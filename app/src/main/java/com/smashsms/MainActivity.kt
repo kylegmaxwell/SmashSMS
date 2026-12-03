@@ -39,6 +39,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -89,8 +90,13 @@ import com.smashsms.data.RuleManifest
 import com.smashsms.data.RuleStat
 import com.smashsms.data.RuleStatsTracker
 import com.smashsms.data.SmashSmsDatabase
+import com.smashsms.filter.RecentMessageScanner
 import com.smashsms.filter.SpamDetector
 import com.smashsms.shizuku.ShizukuHelper
+import com.smashsms.ui.theme.OptionalAmberContainerDark
+import com.smashsms.ui.theme.OptionalAmberContainerLight
+import com.smashsms.ui.theme.OptionalOnAmberContainerDark
+import com.smashsms.ui.theme.OptionalOnAmberContainerLight
 import com.smashsms.ui.theme.ShieldGreenContainerDark
 import com.smashsms.ui.theme.ShieldGreenContainerLight
 import com.smashsms.ui.theme.ShieldOnGreenContainerDark
@@ -218,6 +224,7 @@ fun SmashSmsScreen() {
     val ruleStats by ruleStatDao.observeAll().collectAsState(initial = emptyList())
 
     var status by remember { mutableStateOf(readSetupStatus(context)) }
+    var isScanningRecent by remember { mutableStateOf(false) }
     var blockUnknownImages by remember {
         mutableStateOf(FilterPreferences.isBlockUnknownImagesEnabled(context))
     }
@@ -419,7 +426,43 @@ fun SmashSmsScreen() {
                 snackbarHostState.showSnackbar("Reset rule block & override counts")
             }
         },
+        isScanningRecent = isScanningRecent,
+        onScanRecentMessages = {
+            if (!isScanningRecent) {
+                coroutineScope.launch {
+                    isScanningRecent = true
+                    try {
+                        val summary = RecentMessageScanner.scanRecentMessages(context)
+                        val note = formatScanSummary(summary)
+                        snackbarHostState.showSnackbar(note)
+                    } finally {
+                        isScanningRecent = false
+                    }
+                }
+            }
+        },
     )
+}
+
+internal fun formatScanSummary(summary: RecentMessageScanner.ScanSummary): String {
+    return when {
+        summary.missingSmsPermission && summary.dismissedNotificationsCount == 0 ->
+            "Grant SMS & Contacts permission in Setup to scan inbox"
+        summary.totalNewSpamCount == 0 &&
+            summary.deletedSmsCount == 0 &&
+            summary.dismissedNotificationsCount == 0 ->
+            "Scanned ${summary.scannedSmsCount} recent messages (24h): no spam found"
+        summary.deletedSmsCount > 0 -> {
+            val totalSmashed = summary.totalNewSpamCount.coerceAtLeast(summary.deletedSmsCount)
+            "Smashed $totalSmashed spam from last 24h (${summary.deletedSmsCount} deleted)"
+        }
+        summary.quarantinedSmsCount > 0 && !summary.shizukuAvailable ->
+            "Quarantined ${summary.quarantinedSmsCount} spam from last 24h (start Shizuku to delete from Messages)"
+        summary.dismissedNotificationsCount > 0 && summary.quarantinedSmsCount == 0 ->
+            "Dismissed ${summary.dismissedNotificationsCount} active spam notification(s)"
+        else ->
+            "Scanned ${summary.scannedSmsCount} recent messages (24h): quarantined ${summary.totalNewSpamCount} spam"
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -433,8 +476,10 @@ internal fun SmashSmsContent(
     allowedSenders: List<AllowedSender>,
     ruleStats: List<RuleStat> = emptyList(),
     blockUnknownImages: Boolean = true,
+    isScanningRecent: Boolean = false,
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     onToggleBlockUnknownImages: (Boolean) -> Unit = {},
+    onScanRecentMessages: () -> Unit = {},
     onRequestRuntimePermissions: () -> Unit,
     onOpenNotificationListenerSettings: () -> Unit,
     onRequestShizukuPermission: () -> Unit,
@@ -544,6 +589,8 @@ internal fun SmashSmsContent(
             SmashTab.SETUP -> SetupTabContent(
                 innerPadding = innerPadding,
                 status = status,
+                isScanningRecent = isScanningRecent,
+                onScanRecentMessages = onScanRecentMessages,
                 onRequestRuntimePermissions = onRequestRuntimePermissions,
                 onOpenNotificationListenerSettings = onOpenNotificationListenerSettings,
                 onRequestShizukuPermission = onRequestShizukuPermission,
@@ -1038,6 +1085,8 @@ private fun RulesTabContent(
 private fun SetupTabContent(
     innerPadding: PaddingValues,
     status: SetupStatus,
+    isScanningRecent: Boolean,
+    onScanRecentMessages: () -> Unit,
     onRequestRuntimePermissions: () -> Unit,
     onOpenNotificationListenerSettings: () -> Unit,
     onRequestShizukuPermission: () -> Unit,
@@ -1111,9 +1160,64 @@ private fun SetupTabContent(
                 title = "Silence Google Messages",
                 subtitle = "Optional: set Incoming Messages to Silent so SmashSMS handles sound/vibration only for clean messages",
                 granted = false,
+                optional = true,
                 actionLabel = "App Settings",
                 onClick = onOpenGoogleMessagesNotifications,
             )
+        }
+
+        item {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Retroactive Catch-Up",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+            )
+        }
+
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "Filter Recent Messages",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "Scan the last 24 hours of SMS and active notifications to quarantine or delete spam received before setup.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = onScanRecentMessages,
+                        enabled = !isScanningRecent,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        if (isScanningRecent) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Scanning Last 24 Hours…")
+                        } else {
+                            Text("Scan Last 24 Hours")
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1255,6 +1359,7 @@ private fun PermissionRowCard(
     title: String,
     subtitle: String,
     granted: Boolean,
+    optional: Boolean = false,
     actionLabel: String,
     onClick: () -> Unit,
 ) {
@@ -1262,11 +1367,15 @@ private fun PermissionRowCard(
     val containerColor = when {
         granted && dark -> ShieldGreenContainerDark.copy(alpha = 0.55f)
         granted -> ShieldGreenContainerLight.copy(alpha = 0.65f)
+        optional && dark -> OptionalAmberContainerDark.copy(alpha = 0.6f)
+        optional -> OptionalAmberContainerLight.copy(alpha = 0.75f)
         else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
     }
     val badgeColor = when {
         granted && dark -> ShieldOnGreenContainerDark
         granted -> ShieldOnGreenContainerLight
+        optional && dark -> OptionalOnAmberContainerDark
+        optional -> OptionalOnAmberContainerLight
         else -> MaterialTheme.colorScheme.primary
     }
 
@@ -1274,7 +1383,7 @@ private fun PermissionRowCard(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(containerColor = containerColor),
-        border = if (granted) {
+        border = if (granted || optional) {
             BorderStroke(1.dp, badgeColor.copy(alpha = 0.25f))
         } else {
             null
@@ -1304,7 +1413,7 @@ private fun PermissionRowCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (granted) {
+            if (granted || optional) {
                 OutlinedButton(
                     onClick = onClick,
                     shape = RoundedCornerShape(12.dp),
@@ -1399,10 +1508,10 @@ private fun QuarantinedMessageCard(
                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
                 )
                 StatusChip(
-                    label = if (message.deletedFromTelephony) {
-                        "${message.source} • Deleted"
-                    } else {
-                        "${message.source} • Dismissed"
+                    label = when {
+                        message.deletedFromTelephony -> "${message.source} • Deleted"
+                        message.source == "Notification" -> "${message.source} • Dismissed"
+                        else -> "${message.source} • Quarantined"
                     },
                     containerColor = MaterialTheme.colorScheme.secondaryContainer,
                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer,

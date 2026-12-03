@@ -1,30 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path android:pathData="M31,63.928c0,0 6.4,-11 12.1,-13.1c7.2,-2.6 26,-1.4 26,-1.4l38.1,38.1L107,108.928l-32,-1L31,63.928z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:endX="85.84757"
-                android:endY="92.4963"
-                android:startX="42.9492"
-                android:startY="49.59793"
-                android:type="linear">
-                <item
-                    android:color="#44000000"
-                    android:offset="0.0" />
-                <item
-                    android:color="#00000000"
-                    android:offset="1.0" />
-            </gradient>
-        </aapt:attr>
-    </path>
+    <!-- Subtle shadow behind burst -->
     <path
-        android:fillColor="#FFFFFF"
-        android:fillType="nonZero"
-        android:pathData="M65.3,45.828l3.8,-6.6c0.2,-0.4 0.1,-0.9 -0.3,-1.1c-0.4,-0.2 -0.9,-0.1 -1.1,0.3l-3.9,6.7c-6.3,-2.8 -13.4,-2.8 -19.7,0l-3.9,-6.7c-0.2,-0.4 -0.7,-0.5 -1.1,-0.3C38.8,38.328 38.7,38.828 38.9,39.228l3.8,6.6C36.2,49.428 31.7,56.028 31,63.928h46C76.3,56.028 71.8,49.428 65.3,45.828zM43.4,57.328c-0.8,0 -1.5,-0.5 -1.8,-1.2c-0.3,-0.7 -0.1,-1.5 0.4,-2.1c0.5,-0.5 1.4,-0.7 2.1,-0.4c0.7,0.3 1.2,1 1.2,1.8C45.3,56.528 44.5,57.328 43.4,57.328L43.4,57.328zM64.6,57.328c-0.8,0 -1.5,-0.5 -1.8,-1.2s-0.1,-1.5 0.4,-2.1c0.5,-0.5 1.4,-0.7 2.1,-0.4c0.7,0.3 1.2,1 1.2,1.8C66.5,56.528 65.6,57.328 64.6,57.328L64.6,57.328z"
-        android:strokeWidth="1"
-        android:strokeColor="#00000000" />
+        android:fillColor="#44000000"
+        android:pathData="M59,25 L63,41 L78,34 L69,48 L86,53 L69,58 L78,74 L66,67 L65,85 L57,70 L44,86 L48,69 L31,74 L42,63 L24,54 L41,52 L33,35 L46,44 L45,26 L52,41 Z" />
+
+    <!-- Outer orange-amber boom burst -->
+    <path
+        android:fillColor="#FF8F00"
+        android:pathData="M58,23 L62,39 L77,32 L68,46 L85,51 L68,56 L77,72 L65,65 L64,83 L56,68 L43,84 L47,67 L30,72 L41,61 L23,52 L40,50 L32,33 L45,42 L44,24 L51,39 Z" />
+
+    <!-- Mid golden-yellow burst -->
+    <path
+        android:fillColor="#FFD54F"
+        android:pathData="M57,33 L59,44 L70,39 L64,49 L75,52 L64,55 L70,66 L61,61 L61,74 L55,64 L47,74 L49,63 L38,66 L45,59 L33,53 L44,51 L39,40 L48,46 L47,34 L52,44 Z" />
+
+    <!-- Inner bright flash -->
+    <path
+        android:fillColor="#FFFDE7"
+        android:pathData="M55,43 L57,49 L62,46 L59,51 L65,53 L59,55 L62,60 L58,58 L58,64 L55,59 L50,64 L51,59 L46,60 L49,56 L43,53 L49,52 L46,46 L51,50 L50,43 L53,49 Z" />
+
+    <!-- Small comic spark flecks -->
+    <path
+        android:fillColor="#FFD54F"
+        android:pathData="M70,26 a2.5,2.5 0 1,0 0.1,0 Z" />
+    <path
+        android:fillColor="#FFD54F"
+        android:pathData="M27,40 a2.2,2.2 0 1,0 0.1,0 Z" />
+    <path
+        android:fillColor="#FFD54F"
+        android:pathData="M72,77 a2.2,2.2 0 1,0 0.1,0 Z" />
 </vector>

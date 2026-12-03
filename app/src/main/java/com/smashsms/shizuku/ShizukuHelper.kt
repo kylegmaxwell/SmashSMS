@@ -53,6 +53,17 @@ object ShizukuHelper {
         )
     }
 
+    internal fun buildDeleteByIdCommand(smsId: Long): Array<String> {
+        return arrayOf(
+            "content",
+            "delete",
+            "--uri",
+            "content://sms",
+            "--where",
+            "_id=$smsId",
+        )
+    }
+
     internal fun buildRestoreCommand(
         sender: String,
         body: String,
@@ -101,6 +112,21 @@ object ShizukuHelper {
         return runShizukuCommand(
             cmd = buildDeleteCommand(sender),
             actionLabel = "Deleted SMS for $sender",
+        )
+    }
+
+    /**
+     * Executes `content delete --uri content://sms --where "_id=<ID>"` via Shizuku.newProcess().
+     */
+    fun deleteSmsById(smsId: Long): Boolean {
+        if (!hasPermission()) {
+            Log.w(TAG, "Shizuku unavailable or permission denied; skipping telephony delete")
+            return false
+        }
+        ensureWriteSmsAppOp()
+        return runShizukuCommand(
+            cmd = buildDeleteByIdCommand(smsId),
+            actionLabel = "Deleted SMS id=$smsId",
         )
     }
 

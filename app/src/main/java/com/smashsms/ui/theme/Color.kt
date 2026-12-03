@@ -47,3 +47,8 @@ val ShieldGreenContainerLight = Color(0xFFD4F5E2)
 val ShieldOnGreenContainerLight = Color(0xFF073B22)
 val ShieldGreenContainerDark = Color(0xFF123D27)
 val ShieldOnGreenContainerDark = Color(0xFFA8F0C6)
+
+val OptionalAmberContainerLight = Color(0xFFFFF3CD)
+val OptionalOnAmberContainerLight = Color(0xFF4A3500)
+val OptionalAmberContainerDark = Color(0xFF3D2E0A)
+val OptionalOnAmberContainerDark = Color(0xFFFFDF8E)

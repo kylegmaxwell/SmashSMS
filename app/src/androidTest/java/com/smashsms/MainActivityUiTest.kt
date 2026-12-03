@@ -180,4 +180,49 @@ class MainActivityUiTest {
         composeRule.onNodeWithText("Reset Stats").performClick()
         assertTrue(resetStats)
     }
+
+    @Test
+    fun setupTabTriggersRecentScanAndShowsScanningState() {
+        var scanClicked = false
+        var isScanning by mutableStateOf(false)
+
+        composeRule.setContent {
+            SmashSMSTheme {
+                SmashSmsContent(
+                    status = SetupStatus(
+                        runtimePermissionsGranted = true,
+                        notificationAccessGranted = true,
+                        shizukuRunning = false,
+                        shizukuGranted = false,
+                    ),
+                    selectedTab = SmashTab.SETUP,
+                    onSelectTab = {},
+                    messages = emptyList(),
+                    customKeywords = emptyList(),
+                    allowedSenders = emptyList(),
+                    isScanningRecent = isScanning,
+                    onScanRecentMessages = {
+                        scanClicked = true
+                        isScanning = true
+                    },
+                    onRequestRuntimePermissions = {},
+                    onOpenNotificationListenerSettings = {},
+                    onRequestShizukuPermission = {},
+                    onOpenGoogleMessagesNotifications = {},
+                    onAllowMessage = {},
+                    onDeleteMessage = {},
+                    onClearAll = {},
+                    onAddCustomKeyword = { _, _ -> },
+                    onToggleCustomKeyword = { _, _ -> },
+                    onDeleteCustomKeyword = {},
+                    onRemoveAllowedSender = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Filter Recent Messages").assertIsDisplayed()
+        composeRule.onNodeWithText("Scan Last 24 Hours").performClick()
+        assertTrue(scanClicked)
+        composeRule.onNodeWithText("Scanning Last 24 Hours…").assertIsDisplayed()
+    }
 }

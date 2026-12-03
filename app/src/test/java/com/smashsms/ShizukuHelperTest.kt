@@ -39,6 +39,22 @@ class ShizukuHelperTest {
     }
 
     @Test
+    fun buildDeleteByIdCommandUsesExpectedContentDeleteArguments() {
+        val cmd = ShizukuHelper.buildDeleteByIdCommand(42L)
+        assertArrayEquals(
+            arrayOf(
+                "content",
+                "delete",
+                "--uri",
+                "content://sms",
+                "--where",
+                "_id=42",
+            ),
+            cmd,
+        )
+    }
+
+    @Test
     fun buildRestoreCommandUsesExpectedContentInsertArguments() {
         val cmd = ShizukuHelper.buildRestoreCommand(
             sender = "+15551234567",
