@@ -46,7 +46,11 @@ function Resolve-TargetSerial([string]$AdbPath, [string]$RequestedSerial) {
         return $RequestedSerial
     }
 
-    $lines = & $AdbPath devices
+    $lines = @(& $AdbPath devices)
+    if ($LASTEXITCODE -ne 0) {
+        throw "adb devices failed (exit code $LASTEXITCODE)."
+    }
+
     $connected = @()
     foreach ($line in $lines) {
         if ($line -match '^(\S+)\s+device\s*$') {
@@ -59,40 +63,52 @@ function Resolve-TargetSerial([string]$AdbPath, [string]$RequestedSerial) {
     }
 
     $physical = @($connected | Where-Object { $_ -notlike "emulator-*" })
-    $pool = if ($physical.Count -gt 0) { $physical } else { $connected }
+    $pool = @(if ($physical.Count -gt 0) { $physical } else { $connected })
 
     if ($pool.Count -gt 1) {
         throw ("Multiple devices connected ({0}). Re-run with -Serial <device_serial>." -f ($pool -join ", "))
     }
 
-    return $pool[0]
+    return [string]$pool[0]
 }
 
 $adb = Resolve-AdbPath
 $targetSerial = Resolve-TargetSerial -AdbPath $adb -RequestedSerial $Serial
 
-$pmOutput = & $adb -s $targetSerial shell pm path moe.shizuku.privileged.api 2>$null
+$prevPref = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$pmOutput = @(& $adb -s $targetSerial shell pm path moe.shizuku.privileged.api 2>&1)
+$pmExit = $LASTEXITCODE
+$ErrorActionPreference = $prevPref
+
 $apkLine = $pmOutput | Where-Object { $_ -match '^package:(.+)$' } | Select-Object -First 1
-if (-not $apkLine) {
+if ($pmExit -ne 0 -or -not $apkLine) {
     throw "Shizuku (moe.shizuku.privileged.api) is not installed on the target device."
 }
 
-$apkPath = ($apkLine -replace '^package:', '').Trim()
+$apkPath = ($apkLine.ToString() -replace '^package:', '').Trim()
 $apkDir = $apkPath.Substring(0, $apkPath.LastIndexOf('/'))
 
-$libCandidates = & $adb -s $targetSerial shell find "$apkDir/lib" -name libshizuku.so 2>$null
+$ErrorActionPreference = "Continue"
+$libCandidates = @(& $adb -s $targetSerial shell find "$apkDir/lib" -name libshizuku.so 2>$null)
+$ErrorActionPreference = $prevPref
+
 $starter = $libCandidates | Where-Object { $_ -match 'libshizuku\.so$' } | Select-Object -First 1
 
 if ($starter) {
-    $starter = $starter.Trim()
+    $starter = $starter.ToString().Trim()
     Write-Host "Starting Shizuku via $starter ..."
     & $adb -s $targetSerial shell $starter
     exit $LASTEXITCODE
 }
 
 $legacyScript = "/sdcard/Android/data/moe.shizuku.privileged.api/start.sh"
+$ErrorActionPreference = "Continue"
 & $adb -s $targetSerial shell test -f $legacyScript
-if ($LASTEXITCODE -eq 0) {
+$hasLegacy = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = $prevPref
+
+if ($hasLegacy) {
     Write-Host "Starting Shizuku via $legacyScript ..."
     & $adb -s $targetSerial shell sh $legacyScript
     exit $LASTEXITCODE
