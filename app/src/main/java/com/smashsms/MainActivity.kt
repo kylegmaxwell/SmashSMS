@@ -1639,7 +1639,7 @@ private fun SmashSmsPreview() {
                     sender = "+15550192834",
                     body = "URGENT FEC DEADLINE: Chip in now for a 400% match via ActBlue! Reply STOP to end.",
                     timestamp = 1700000000000L,
-                    matchedRule = "ActBlue",
+                    matchedRule = "Political",
                     source = "SMS",
                     deletedFromTelephony = true,
                 ),

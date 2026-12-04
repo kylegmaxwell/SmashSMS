@@ -43,6 +43,7 @@ class SpamDetectorTest {
             "Please stop by the grocery store on your way home.",
             "Running 10 minutes late!",
             "We support end to end encryption.",
+            "Did you talk to your realtor about the inspection?",
             "Support the campaign on WinRed right now!",
             "Link from ngpvan.com/xyz",
         )
@@ -58,7 +59,23 @@ class SpamDetectorTest {
     fun detectReturnsMatchedRuleName() {
         val match = SpamDetector.detect("Donate via ActBlue before the FEC deadline")
         assertTrue(match.isSpam)
-        assertEquals("ActBlue", match.matchedRule)
+        assertEquals("Political", match.matchedRule)
+    }
+
+    @Test
+    fun politicalVariantsAllMapToSinglePoliticalRule() {
+        val politicalSamples = listOf(
+            "Donate today at https://secure.actblue.com/donate/example",
+            "Just voted! Share this: examplepac.com/l/def456",
+            "Link without footer: https://sample-pac.com/l/jkl012",
+        )
+        for (sample in politicalSamples) {
+            val match = SpamDetector.detect(sample)
+            assertTrue("Expected political match for: $sample", match.isSpam)
+            assertEquals("Political", match.matchedRule)
+        }
+        assertFalse(SpamDetector.builtInRuleNames().contains("ActBlue"))
+        assertFalse(SpamDetector.builtInRuleNames().contains("PAC Shortlink"))
     }
 
     @Test
@@ -80,6 +97,49 @@ class SpamDetectorTest {
         assertFalse(SpamDetector.builtInRuleNames().contains("Stop2End"))
         assertFalse(SpamDetector.builtInRuleNames().contains("Stop to End"))
         assertFalse(SpamDetector.builtInRuleNames().contains("Reply STOP/END"))
+    }
+
+    @Test
+    fun fundraisingVariantsAllMapToSingleFundraisingRule() {
+        val fundraisingSamples = listOf(
+            "Can you chip in \$5 before midnight?",
+            "UNLOCK YOUR 400% MATCH BEFORE MIDNIGHT!",
+            "2x match available now",
+            "FEC deadline is tonight at 11:59 PM.",
+            "End-of-quarter goal tonight",
+            "Mid-month deadline approaching",
+            "Urgent match for grassroots donors",
+            "Triple match or quadruple match",
+            "Please donate any amount today",
+        )
+        for (sample in fundraisingSamples) {
+            val match = SpamDetector.detect(sample)
+            assertTrue("Expected fundraising match for: $sample", match.isSpam)
+            assertEquals("Fundraising", match.matchedRule)
+        }
+        assertFalse(SpamDetector.builtInRuleNames().contains("Chip In"))
+        assertFalse(SpamDetector.builtInRuleNames().contains("Match Multiplier"))
+        assertFalse(SpamDetector.builtInRuleNames().contains("FEC Deadline"))
+        assertFalse(SpamDetector.builtInRuleNames().contains("Fundraising Deadline"))
+    }
+
+    @Test
+    fun realEstateVariantsAllMapToRealEstateRule() {
+        val realEstateSamples = listOf(
+            "I'm working with realtors in Springfield and there are buyers looking.",
+            "Do you have any plans to sell this year?",
+            "Any plans of moving soon?",
+            "Interested in selling your house as-is?",
+            "We have cash buyers ready to purchase your property.",
+            "Looking for an all-cash offer on your home?",
+            "Buying off-market properties in your area.",
+        )
+        for (sample in realEstateSamples) {
+            val match = SpamDetector.detect(sample)
+            assertTrue("Expected real estate match for: $sample", match.isSpam)
+            assertEquals("Real Estate", match.matchedRule)
+        }
+        assertFalse(SpamDetector.builtInRuleNames().contains("Realtor Cold Text"))
     }
 
     @Test

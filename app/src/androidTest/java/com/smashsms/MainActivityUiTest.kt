@@ -74,7 +74,7 @@ class MainActivityUiTest {
             sender = "+15550192834",
             body = "Chip in now via ActBlue!",
             timestamp = 1_700_000_000_000L,
-            matchedRule = "ActBlue",
+            matchedRule = "Political",
             source = "SMS",
             deletedFromTelephony = true,
         )
@@ -110,7 +110,7 @@ class MainActivityUiTest {
 
         composeRule.onNodeWithText("Quarantined Messages (1)").assertIsDisplayed()
         composeRule.onNodeWithText("+15550192834").assertIsDisplayed()
-        composeRule.onNodeWithText("ActBlue").assertIsDisplayed()
+        composeRule.onNodeWithText("Political").assertIsDisplayed()
         composeRule.onNodeWithText("SMS • Deleted").assertIsDisplayed()
         composeRule.onNodeWithText("Chip in now via ActBlue!").assertIsDisplayed()
 
@@ -149,7 +149,7 @@ class MainActivityUiTest {
                         AllowedSender(id = 1L, sender = "+15550192834"),
                     ),
                     ruleStats = listOf(
-                        RuleStat(ruleName = "ActBlue", blockedCount = 3, overrideCount = 1),
+                        RuleStat(ruleName = "Political", blockedCount = 3, overrideCount = 1),
                     ),
                     blockUnknownImages = blockUnknownImages,
                     allowVerifiedBusinesses = allowVerifiedBusinesses,
@@ -200,7 +200,7 @@ class MainActivityUiTest {
             .performClick()
         assertTrue(resetStats)
 
-        composeRule.onNodeWithText("ActBlue • 3💥 1📥").assertExists()
+        composeRule.onNodeWithText("Political • 3💥 1📥").assertExists()
     }
 
     @Test

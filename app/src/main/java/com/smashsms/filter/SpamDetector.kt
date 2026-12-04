@@ -18,7 +18,10 @@ object SpamDetector {
     const val RULE_UNKNOWN_IMAGE = "Unknown Image"
 
     private val rules: List<SpamRule> = listOf(
-        SpamRule("ActBlue", Regex("actblue", RegexOption.IGNORE_CASE)),
+        SpamRule(
+            "Political",
+            Regex("""actblue|\b[a-z0-9-]+pac\.(?:com|org|net)/\S+""", RegexOption.IGNORE_CASE),
+        ),
         SpamRule(
             "Opt-Out Prompt",
             Regex(
@@ -26,24 +29,17 @@ object SpamDetector {
                 RegexOption.IGNORE_CASE,
             ),
         ),
-        SpamRule("Chip In", Regex("""\bchip\s+in\b""", RegexOption.IGNORE_CASE)),
-        SpamRule("Match Multiplier", Regex("""\b(?:\d{2,4}%|\d+x)\s*match\b""", RegexOption.IGNORE_CASE)),
-        SpamRule("FEC Deadline", Regex("""\bfec\s+deadline\b""", RegexOption.IGNORE_CASE)),
         SpamRule(
-            "Fundraising Deadline",
+            "Fundraising",
             Regex(
-                """\b(end[-\s]+of[-\s]+quarter|mid[-\s]+month\s+deadline|urgent\s+match|triple\s+match|quadruple\s+match|grassroots\s+donors|donate\s+any\s+amount)\b""",
+                """\b(?:chip\s+in|(?:\d{2,4}%|\d+x)\s*match|fec\s+deadline|end[-\s]+of[-\s]+quarter|mid[-\s]+month\s+deadline|urgent\s+match|triple\s+match|quadruple\s+match|grassroots\s+donors|donate\s+any\s+amount)\b""",
                 RegexOption.IGNORE_CASE,
             ),
         ),
         SpamRule(
-            "PAC Shortlink",
-            Regex("""\b[a-z0-9-]+pac\.(?:com|org|net)/\S+""", RegexOption.IGNORE_CASE),
-        ),
-        SpamRule(
-            "Realtor Cold Text",
+            "Real Estate",
             Regex(
-                """\bworking\s+with\s+realtors\b|\bplans\s+of\s+(?:moving|selling)\b""",
+                """\b(?:working\s+with\s+realtors?|plans\s+(?:of|to)\s+(?:moving|move|selling|sell)|(?:buy|buying|purchase|purchasing|sell|selling)\s+your\s+(?:home|house|property)|(?:all[-\s]+)?cash\s+(?:offer|buyers?)|off[-\s]+market\s+(?:homes?|houses?|propert(?:y|ies)|offers?|buyers?))\b""",
                 RegexOption.IGNORE_CASE,
             ),
         ),

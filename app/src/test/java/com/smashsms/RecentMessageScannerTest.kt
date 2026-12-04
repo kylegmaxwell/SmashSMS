@@ -57,7 +57,7 @@ class RecentMessageScannerTest {
         assertEquals(2, decisions.size)
         val first = decisions[0] as RecentMessageScanner.ScanDecision.QuarantineNew
         assertEquals(1L, first.candidate.id)
-        assertEquals("ActBlue", first.matchedRule)
+        assertEquals("Political", first.matchedRule)
 
         val second = decisions[1] as RecentMessageScanner.ScanDecision.QuarantineNew
         assertEquals(5L, second.candidate.id)
