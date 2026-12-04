@@ -64,11 +64,26 @@ object ShizukuHelper {
         )
     }
 
+    internal fun buildDeleteMmsByIdCommand(mmsId: Long): Array<String> {
+        return arrayOf(
+            "content",
+            "delete",
+            "--uri",
+            "content://mms",
+            "--where",
+            "_id=$mmsId",
+        )
+    }
+
     internal fun buildRestoreCommand(
         sender: String,
         body: String,
         timestamp: Long,
     ): Array<String> {
+        val sanitizedBody = body
+            .replace("\r\n", " ")
+            .replace('\n', ' ')
+            .replace('\r', ' ')
         return arrayOf(
             "content",
             "insert",
@@ -77,7 +92,7 @@ object ShizukuHelper {
             "--bind",
             "address:s:$sender",
             "--bind",
-            "body:s:$body",
+            "body:s:$sanitizedBody",
             "--bind",
             "date:l:$timestamp",
             "--bind",
@@ -127,6 +142,21 @@ object ShizukuHelper {
         return runShizukuCommand(
             cmd = buildDeleteByIdCommand(smsId),
             actionLabel = "Deleted SMS id=$smsId",
+        )
+    }
+
+    /**
+     * Executes `content delete --uri content://mms --where "_id=<ID>"` via Shizuku.newProcess().
+     */
+    fun deleteMmsById(mmsId: Long): Boolean {
+        if (!hasPermission()) {
+            Log.w(TAG, "Shizuku unavailable or permission denied; skipping MMS telephony delete")
+            return false
+        }
+        ensureWriteSmsAppOp()
+        return runShizukuCommand(
+            cmd = buildDeleteMmsByIdCommand(mmsId),
+            actionLabel = "Deleted MMS id=$mmsId",
         )
     }
 

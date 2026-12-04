@@ -263,14 +263,20 @@ fun SmashSmsScreen() {
                 try {
                     RuleStatsTracker.syncVersionIfNeeded(context, db)
                     val pkgInfo = context.packageManager.getPackageInfo(context.packageName, 0)
+                    val allowedSnapshot = allowedDao.getAll()
+                    val quarantinedSnapshot = messageDao.getRecent(0L)
                     val json = RuleManifest.buildJson(
                         appVersionName = pkgInfo.versionName.orEmpty(),
                         appVersionCode = pkgInfo.longVersionCode,
                         builtInRuleNames = SpamDetector.builtInRuleNames(),
                         stats = ruleStatDao.getAll(),
                         customKeywords = customKeywords,
-                        allowedSendersCount = allowedSenders.size,
-                        quarantinedMessagesCount = quarantinedMessages.size,
+                        allowedSendersCount = allowedSnapshot.size,
+                        quarantinedMessagesCount = quarantinedSnapshot.size,
+                        blockUnknownImages = FilterPreferences.isBlockUnknownImagesEnabled(context),
+                        allowVerifiedBusinesses = FilterPreferences.isAllowVerifiedBusinessesEnabled(context),
+                        allowedSenders = allowedSnapshot,
+                        quarantinedMessages = quarantinedSnapshot,
                     )
                     context.contentResolver.openOutputStream(uri)?.use { out ->
                         out.write(json.toByteArray(Charsets.UTF_8))
@@ -678,8 +684,7 @@ private fun ReviewTabContent(
         item {
             SmashHeroCard(
                 status = status,
-                quarantinedCount = messages.size,
-                totalBlockedCount = totalBlockedCount,
+                smashedCount = messages.size,
             )
         }
 
@@ -973,7 +978,7 @@ private fun RulesTabContent(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
@@ -981,6 +986,8 @@ private fun RulesTabContent(
                                 text = keyword.keyword,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
                             )
                             Text(
                                 text = if (keyword.isRegex) "Regex • Case-insensitive" else "Phrase • Case-insensitive",
@@ -997,7 +1004,11 @@ private fun RulesTabContent(
                                 onCheckedChange = { onToggleCustomKeyword(keyword.id, it) },
                             )
                             TextButton(onClick = { onDeleteCustomKeyword(keyword.id) }) {
-                                Text("Remove")
+                                Text(
+                                    text = "Remove",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
                             }
                         }
                     }
@@ -1037,16 +1048,23 @@ private fun RulesTabContent(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
                             text = allowed.sender,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Medium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
                         TextButton(onClick = { onRemoveAllowedSender(allowed.id) }) {
-                            Text("Remove")
+                            Text(
+                                text = "Remove",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
                         }
                     }
                 }
@@ -1306,10 +1324,8 @@ private fun ProtectionPill(fullyArmed: Boolean) {
 @Composable
 private fun SmashHeroCard(
     status: SetupStatus,
-    quarantinedCount: Int,
-    totalBlockedCount: Int,
+    smashedCount: Int,
 ) {
-    val effectiveTotalBlocked = maxOf(quarantinedCount, totalBlockedCount)
     val gradient = Brush.linearGradient(
         colors = listOf(
             MaterialTheme.colorScheme.primaryContainer,
@@ -1351,10 +1367,10 @@ private fun SmashHeroCard(
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
-                            text = when {
-                                effectiveTotalBlocked == 0 -> "Ready to Smash Spam"
-                                quarantinedCount == 0 -> "$effectiveTotalBlocked Blocked • Nothing New"
-                                else -> "$effectiveTotalBlocked Spam Smashed"
+                            text = if (smashedCount == 0) {
+                                "Ready to Smash Spam"
+                            } else {
+                                "$smashedCount Spam Smashed"
                             },
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,

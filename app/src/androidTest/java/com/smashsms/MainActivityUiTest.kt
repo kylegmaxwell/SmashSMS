@@ -172,9 +172,10 @@ class MainActivityUiTest {
             }
         }
 
-        composeRule.onNodeWithText("5 Blocked • Nothing New").assertDoesNotExist()
-        composeRule.onNodeWithText("3 Blocked • Nothing New").assertIsDisplayed()
+        composeRule.onNodeWithText("3 Blocked • Nothing New").assertDoesNotExist()
+        composeRule.onNodeWithText("Ready to Smash Spam").assertIsDisplayed()
         composeRule.onNodeWithText("Inbox clean — nothing new").assertIsDisplayed()
+        composeRule.onNodeWithText("3 blocked total, 0 waiting for review. Messages from saved contacts and verified businesses are never filtered.").assertIsDisplayed()
 
         composeRule.onNodeWithText("Rules").performClick()
         composeRule.onNodeWithText("Block Unknown Images").assertIsDisplayed()
@@ -302,5 +303,49 @@ class MainActivityUiTest {
         composeRule.waitForIdle()
         assertEquals(SmashTab.REVIEW, currentTab)
         composeRule.onNodeWithText("Ready to Smash Spam").assertIsDisplayed()
+    }
+
+    @Test
+    fun rulesTabLongAllowedSenderKeepsRemoveButtonClickable() {
+        var removedId: Long? = null
+        val longRbmSender = "very_long_corner_pharmacy_verified_business_agent@rbm.goog"
+
+        composeRule.setContent {
+            SmashSMSTheme {
+                SmashSmsContent(
+                    status = SetupStatus(
+                        runtimePermissionsGranted = true,
+                        notificationAccessGranted = true,
+                        shizukuRunning = true,
+                        shizukuGranted = true,
+                    ),
+                    selectedTab = SmashTab.RULES,
+                    onSelectTab = {},
+                    messages = emptyList(),
+                    customKeywords = emptyList(),
+                    allowedSenders = listOf(AllowedSender(id = 7L, sender = longRbmSender)),
+                    onRequestRuntimePermissions = {},
+                    onOpenNotificationListenerSettings = {},
+                    onRequestShizukuPermission = {},
+                    onOpenGoogleMessagesNotifications = {},
+                    onAllowMessage = {},
+                    onDeleteMessage = {},
+                    onClearAll = {},
+                    onAddCustomKeyword = { _, _ -> },
+                    onToggleCustomKeyword = { _, _ -> },
+                    onDeleteCustomKeyword = {},
+                    onRemoveAllowedSender = { removedId = it },
+                )
+            }
+        }
+
+        composeRule.onNodeWithText(longRbmSender)
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeRule.onNodeWithText("Remove")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        assertEquals(7L, removedId)
     }
 }

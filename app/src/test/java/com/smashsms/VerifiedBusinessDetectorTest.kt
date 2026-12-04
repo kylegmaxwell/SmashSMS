@@ -45,6 +45,31 @@ class VerifiedBusinessDetectorTest {
     }
 
     @Test
+    fun detectsRbmAgentAddresses() {
+        assertTrue(
+            VerifiedBusinessDetector.isVerifiedBusiness(
+                senderNumber = "corner_pharmacy_1234_agent@rbm.goog",
+                senderDisplay = "corner_pharmacy_1234_agent@rbm.goog",
+                mapiConversationKind = null,
+            ),
+        )
+        assertTrue(
+            VerifiedBusinessDetector.isVerifiedBusiness(
+                senderNumber = null,
+                senderDisplay = "TAX_SERVICE_ALERTS_AGENT@RBM.GOOG",
+                mapiConversationKind = 1,
+            ),
+        )
+        assertTrue(
+            VerifiedBusinessDetector.isVerifiedBusiness(
+                senderNumber = "tax_service_alerts_agent@rbm.goog",
+                senderDisplay = "Tax Service Alerts",
+                mapiConversationKind = null,
+            ),
+        )
+    }
+
+    @Test
     fun rejectsPhoneNumbersShortCodesAndMissingSenders() {
         assertFalse(
             VerifiedBusinessDetector.isVerifiedBusiness(

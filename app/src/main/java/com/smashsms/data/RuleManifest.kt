@@ -2,6 +2,8 @@ package com.smashsms.data
 
 import android.content.Context
 import androidx.core.content.edit
+import com.smashsms.filter.ContactChecker
+import com.smashsms.filter.VerifiedBusinessDetector
 import java.time.Instant
 
 object RuleStatsTracker {
@@ -49,7 +51,7 @@ object RuleStatsTracker {
 }
 
 object RuleManifest {
-    const val SCHEMA_VERSION = 1
+    const val SCHEMA_VERSION = 2
 
     fun buildJson(
         appVersionName: String,
@@ -59,6 +61,10 @@ object RuleManifest {
         customKeywords: List<CustomKeyword>,
         allowedSendersCount: Int,
         quarantinedMessagesCount: Int,
+        blockUnknownImages: Boolean = true,
+        allowVerifiedBusinesses: Boolean = true,
+        allowedSenders: List<AllowedSender> = emptyList(),
+        quarantinedMessages: List<QuarantinedMessage> = emptyList(),
         exportedAtIso: String = Instant.now().toString(),
     ): String {
         val statsByRule = stats.associateBy { it.ruleName }
@@ -72,17 +78,46 @@ object RuleManifest {
             stat.ruleName !in builtInSet && stat.ruleName !in customStatKeys
         }
 
+        var allowedRbmAgents = 0
+        var allowedPhoneNumbers = 0
+        var allowedNamedSenders = 0
+        for (entry in allowedSenders) {
+            val value = entry.sender.trim()
+            when {
+                VerifiedBusinessDetector.isRbmAgentAddress(value) -> allowedRbmAgents++
+                ContactChecker.looksLikePhoneNumber(value) -> allowedPhoneNumbers++
+                else -> allowedNamedSenders++
+            }
+        }
+
+        val quarantinedBySource = quarantinedMessages
+            .groupingBy { it.source.ifBlank { "Unknown" } }
+            .eachCount()
+            .toSortedMap()
+        val deletedFromTelephonyCount = quarantinedMessages.count { it.deletedFromTelephony }
+
         val sb = StringBuilder()
         sb.appendLine("{")
         sb.appendLine("  \"schemaVersion\": $SCHEMA_VERSION,")
         sb.appendLine("  \"exportedAt\": ${jsonString(exportedAtIso)},")
         sb.appendLine("  \"appVersion\": ${jsonString(appVersionName)},")
         sb.appendLine("  \"appVersionCode\": $appVersionCode,")
+        sb.appendLine("  \"settings\": {")
+        sb.appendLine("    \"blockUnknownImages\": $blockUnknownImages,")
+        sb.appendLine("    \"allowVerifiedBusinesses\": $allowVerifiedBusinesses")
+        sb.appendLine("  },")
         sb.appendLine("  \"summary\": {")
         sb.appendLine("    \"totalBlocks\": $totalBlocks,")
         sb.appendLine("    \"totalOverrides\": $totalOverrides,")
         sb.appendLine("    \"allowedSendersCount\": $allowedSendersCount,")
-        sb.appendLine("    \"quarantinedMessagesCount\": $quarantinedMessagesCount")
+        sb.appendLine("    \"allowedSendersBreakdown\": {")
+        sb.appendLine("      \"phoneNumbers\": $allowedPhoneNumbers,")
+        sb.appendLine("      \"rbmAgents\": $allowedRbmAgents,")
+        sb.appendLine("      \"namedSenders\": $allowedNamedSenders")
+        sb.appendLine("    },")
+        sb.appendLine("    \"quarantinedMessagesCount\": $quarantinedMessagesCount,")
+        sb.appendLine("    \"deletedFromTelephonyCount\": $deletedFromTelephonyCount,")
+        sb.appendLine("    \"quarantinedBySource\": {${formatCountMap(quarantinedBySource)}}")
         sb.appendLine("  },")
 
         sb.appendLine("  \"builtInRules\": [")
@@ -92,7 +127,8 @@ object RuleManifest {
             sb.appendLine(
                 "    { \"name\": ${jsonString(ruleName)}, " +
                     "\"blockedCount\": ${stat?.blockedCount ?: 0}, " +
-                    "\"overrideCount\": ${stat?.overrideCount ?: 0} }$comma",
+                    "\"overrideCount\": ${stat?.overrideCount ?: 0}, " +
+                    "\"lastTriggeredAt\": ${formatTimestampJson(stat?.lastUpdatedAt)} }$comma",
             )
         }
         sb.appendLine("  ],")
@@ -106,7 +142,8 @@ object RuleManifest {
                     "\"isRegex\": ${kw.isRegex}, " +
                     "\"enabled\": ${kw.enabled}, " +
                     "\"blockedCount\": ${stat?.blockedCount ?: 0}, " +
-                    "\"overrideCount\": ${stat?.overrideCount ?: 0} }$comma",
+                    "\"overrideCount\": ${stat?.overrideCount ?: 0}, " +
+                    "\"lastTriggeredAt\": ${formatTimestampJson(stat?.lastUpdatedAt)} }$comma",
             )
         }
         sb.appendLine("  ],")
@@ -117,12 +154,28 @@ object RuleManifest {
             sb.appendLine(
                 "    { \"ruleName\": ${jsonString(stat.ruleName)}, " +
                     "\"blockedCount\": ${stat.blockedCount}, " +
-                    "\"overrideCount\": ${stat.overrideCount} }$comma",
+                    "\"overrideCount\": ${stat.overrideCount}, " +
+                    "\"lastTriggeredAt\": ${formatTimestampJson(stat.lastUpdatedAt)} }$comma",
             )
         }
         sb.appendLine("  ]")
         sb.append("}")
         return sb.toString()
+    }
+
+    private fun formatCountMap(counts: Map<String, Int>): String {
+        if (counts.isEmpty()) return ""
+        return counts.entries.joinToString(", ", prefix = " ", postfix = " ") { (key, count) ->
+            "${jsonString(key)}: $count"
+        }
+    }
+
+    private fun formatTimestampJson(epochMs: Long?): String {
+        return if (epochMs != null && epochMs > 0L) {
+            jsonString(Instant.ofEpochMilli(epochMs).toString())
+        } else {
+            "null"
+        }
     }
 
     private fun jsonString(value: String): String {

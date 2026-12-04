@@ -55,6 +55,22 @@ class ShizukuHelperTest {
     }
 
     @Test
+    fun buildDeleteMmsByIdCommandUsesExpectedContentDeleteArguments() {
+        val cmd = ShizukuHelper.buildDeleteMmsByIdCommand(99L)
+        assertArrayEquals(
+            arrayOf(
+                "content",
+                "delete",
+                "--uri",
+                "content://mms",
+                "--where",
+                "_id=99",
+            ),
+            cmd,
+        )
+    }
+
+    @Test
     fun buildRestoreCommandUsesExpectedContentInsertArguments() {
         val cmd = ShizukuHelper.buildRestoreCommand(
             sender = "+15551234567",
@@ -71,6 +87,34 @@ class ShizukuHelperTest {
                 "address:s:+15551234567",
                 "--bind",
                 "body:s:Hello there!",
+                "--bind",
+                "date:l:1700000000000",
+                "--bind",
+                "read:i:0",
+                "--bind",
+                "type:i:1",
+            ),
+            cmd,
+        )
+    }
+
+    @Test
+    fun buildRestoreCommandReplacesNewlinesWithSpaces() {
+        val cmd = ShizukuHelper.buildRestoreCommand(
+            sender = "+15551234567",
+            body = "Line one\r\nLine two\nLine three\rLine four",
+            timestamp = 1_700_000_000_000L,
+        )
+        assertArrayEquals(
+            arrayOf(
+                "content",
+                "insert",
+                "--uri",
+                "content://sms/inbox",
+                "--bind",
+                "address:s:+15551234567",
+                "--bind",
+                "body:s:Line one Line two Line three Line four",
                 "--bind",
                 "date:l:1700000000000",
                 "--bind",

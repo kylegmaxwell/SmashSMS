@@ -44,6 +44,7 @@ class SpamDetectorTest {
             "Running 10 minutes late!",
             "We support end to end encryption.",
             "Did you talk to your realtor about the inspection?",
+            "Want to play pac-man or visit the pacific coast?",
             "Support the campaign on WinRed right now!",
             "Link from ngpvan.com/xyz",
         )
@@ -68,6 +69,7 @@ class SpamDetectorTest {
             "Donate today at https://secure.actblue.com/donate/example",
             "Just voted! Share this: examplepac.com/l/def456",
             "Link without footer: https://sample-pac.com/l/jkl012",
+            "Asking for \$5 for EXAMPLE PAC today.",
         )
         for (sample in politicalSamples) {
             val match = SpamDetector.detect(sample)
@@ -111,6 +113,8 @@ class SpamDetectorTest {
             "Urgent match for grassroots donors",
             "Triple match or quadruple match",
             "Please donate any amount today",
+            "Please make a donation of \$5 today",
+            "We are asking for \$10 before midnight",
         )
         for (sample in fundraisingSamples) {
             val match = SpamDetector.detect(sample)

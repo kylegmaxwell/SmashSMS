@@ -5,6 +5,7 @@ import android.content.pm.ShortcutInfo
 object VerifiedBusinessDetector {
     const val EXTRA_MAPI_CONVERSATION_KIND = "mapi_conversation_kind"
     const val CONVERSATION_KIND_BUSINESS = 6
+    private const val RBM_DOMAIN_SUFFIX = "@rbm.goog"
 
     /**
      * Extracts Google Messages' `mapi_conversation_kind` integer from a conversation [ShortcutInfo]
@@ -29,7 +30,8 @@ object VerifiedBusinessDetector {
      * Matches when:
      * 1. Google Messages shortcut metadata marks the thread as a business conversation
      *    (`mapi_conversation_kind == 6`), OR
-     * 2. No numeric phone number (`tel:` URI) is present and [senderDisplay] is a non-numeric
+     * 2. Sender address is an RBM agent JID (`*@rbm.goog`), OR
+     * 3. No numeric phone number (`tel:` URI) is present and [senderDisplay] is a non-numeric
      *    name (such as "Tax Service Alerts" or "Corner Pharmacy").
      */
     fun isVerifiedBusiness(
@@ -40,6 +42,9 @@ object VerifiedBusinessDetector {
         if (mapiConversationKind == CONVERSATION_KIND_BUSINESS) {
             return true
         }
+        if (isRbmAgentAddress(senderNumber) || isRbmAgentAddress(senderDisplay)) {
+            return true
+        }
         if (!senderNumber.isNullOrBlank()) {
             return false
         }
@@ -48,5 +53,10 @@ object VerifiedBusinessDetector {
             return false
         }
         return !ContactChecker.looksLikePhoneNumber(display)
+    }
+
+    internal fun isRbmAgentAddress(value: String?): Boolean {
+        val trimmed = value?.trim().orEmpty()
+        return trimmed.endsWith(RBM_DOMAIN_SUFFIX, ignoreCase = true)
     }
 }

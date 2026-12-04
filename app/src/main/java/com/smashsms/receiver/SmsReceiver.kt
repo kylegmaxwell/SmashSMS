@@ -5,10 +5,12 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Telephony
 import android.util.Log
+import com.smashsms.data.FilterPreferences
 import com.smashsms.data.QuarantinedMessage
 import com.smashsms.data.SmashSmsDatabase
 import com.smashsms.filter.ContactChecker
 import com.smashsms.filter.SpamDetector
+import com.smashsms.filter.VerifiedBusinessDetector
 import com.smashsms.shizuku.ShizukuHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -65,8 +67,17 @@ class SmsReceiver : BroadcastReceiver() {
                 com.smashsms.data.RuleStatsTracker.syncVersionIfNeeded(appContext, db)
                 val allowedSenders = db.allowedSenderDao().getAll()
                 val customKeywords = db.customKeywordDao().getEnabled()
+                val allowVerifiedBusinesses = FilterPreferences.isAllowVerifiedBusinessesEnabled(appContext)
 
                 val spamMatches = candidates.mapNotNull { candidate ->
+                    if (allowVerifiedBusinesses &&
+                        VerifiedBusinessDetector.isVerifiedBusiness(
+                            senderNumber = candidate.sender.takeIf { ContactChecker.looksLikePhoneNumber(it) },
+                            senderDisplay = candidate.sender,
+                        )
+                    ) {
+                        return@mapNotNull null
+                    }
                     if (allowedSenders.any { it.matches(candidate.sender) }) {
                         return@mapNotNull null
                     }

@@ -4,6 +4,8 @@ import com.smashsms.data.AllowedSender
 import com.smashsms.data.CustomKeyword
 import com.smashsms.data.QuarantinedMessage
 import com.smashsms.filter.RecentMessageScanner
+import com.smashsms.filter.SpamDetector
+import com.smashsms.service.NotificationGatekeeper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -132,5 +134,122 @@ class RecentMessageScannerTest {
         assertTrue(decisions[1] is RecentMessageScanner.ScanDecision.QuarantineNew)
         val newEntry = decisions[1] as RecentMessageScanner.ScanDecision.QuarantineNew
         assertEquals(12L, newEntry.candidate.id)
+    }
+
+    @Test
+    fun quarantinesMmsUnknownImagesAndRespectsGroupImageGuard() {
+        val now = 1_700_000_000_000L
+        val candidates = listOf(
+            RecentMessageScanner.SmsCandidate(
+                id = 201L,
+                sender = "+15553330001",
+                body = "Check out this flyer",
+                timestamp = now - 10_000L,
+                isMms = true,
+                hasImage = true,
+                allowUnknownImageBlock = true,
+            ),
+            RecentMessageScanner.SmsCandidate(
+                id = 202L,
+                sender = "+15553330002",
+                body = "",
+                timestamp = now - 20_000L,
+                isMms = true,
+                hasImage = true,
+                allowUnknownImageBlock = true,
+            ),
+            RecentMessageScanner.SmsCandidate(
+                id = 203L,
+                sender = "+15553330003",
+                body = "Family photo!",
+                timestamp = now - 30_000L,
+                isMms = true,
+                hasImage = true,
+                allowUnknownImageBlock = false,
+            ),
+            RecentMessageScanner.SmsCandidate(
+                id = 204L,
+                sender = "+15553330004",
+                body = "Donate via Example PAC today",
+                timestamp = now - 40_000L,
+                isMms = true,
+                hasImage = true,
+                allowUnknownImageBlock = false,
+            ),
+        )
+
+        val decisions = RecentMessageScanner.planScanDecisions(
+            candidates = candidates,
+            allowedSenders = emptyList(),
+            customKeywords = emptyList(),
+            existingQuarantined = emptyList(),
+            isContact = { false },
+            blockUnknownImages = true,
+        )
+
+        assertEquals(3, decisions.size)
+
+        val first = decisions[0] as RecentMessageScanner.ScanDecision.QuarantineNew
+        assertEquals(201L, first.candidate.id)
+        assertEquals(SpamDetector.RULE_UNKNOWN_IMAGE, first.matchedRule)
+
+        val second = decisions[1] as RecentMessageScanner.ScanDecision.QuarantineNew
+        assertEquals(202L, second.candidate.id)
+        assertEquals(NotificationGatekeeper.IMAGE_ATTACHMENT_PLACEHOLDER, second.candidate.body)
+        assertEquals(SpamDetector.RULE_UNKNOWN_IMAGE, second.matchedRule)
+
+        val third = decisions[2] as RecentMessageScanner.ScanDecision.QuarantineNew
+        assertEquals(204L, third.candidate.id)
+        assertEquals("Political", third.matchedRule)
+    }
+
+    @Test
+    fun skipsVerifiedBusinessesAndRbmAgentsWhenAllowed() {
+        val now = 1_700_000_000_000L
+        val candidates = listOf(
+            RecentMessageScanner.SmsCandidate(
+                id = 301L,
+                sender = "corner_pharmacy_1234_agent@rbm.goog",
+                body = "Your prescription is ready. Reply STOP to opt out",
+                timestamp = now - 10_000L,
+            ),
+            RecentMessageScanner.SmsCandidate(
+                id = 302L,
+                sender = "Tax Service Alerts",
+                body = "Your verification code is 123456. STOP to opt out.",
+                timestamp = now - 20_000L,
+            ),
+            RecentMessageScanner.SmsCandidate(
+                id = 303L,
+                sender = "+15554440001",
+                body = "Urgent alert! Reply STOP to opt out",
+                timestamp = now - 30_000L,
+            ),
+        )
+
+        val allowedDecisions = RecentMessageScanner.planScanDecisions(
+            candidates = candidates,
+            allowedSenders = emptyList(),
+            customKeywords = emptyList(),
+            existingQuarantined = emptyList(),
+            isContact = { false },
+            allowVerifiedBusinesses = true,
+        )
+
+        assertEquals(1, allowedDecisions.size)
+        val flagged = allowedDecisions.single() as RecentMessageScanner.ScanDecision.QuarantineNew
+        assertEquals(303L, flagged.candidate.id)
+        assertEquals("Opt-Out Prompt", flagged.matchedRule)
+
+        val blockedDecisions = RecentMessageScanner.planScanDecisions(
+            candidates = candidates,
+            allowedSenders = emptyList(),
+            customKeywords = emptyList(),
+            existingQuarantined = emptyList(),
+            isContact = { false },
+            allowVerifiedBusinesses = false,
+        )
+
+        assertEquals(3, blockedDecisions.size)
     }
 }

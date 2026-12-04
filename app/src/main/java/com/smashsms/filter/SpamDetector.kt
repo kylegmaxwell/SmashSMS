@@ -7,8 +7,10 @@ object SpamDetector {
 
     data class SpamRule(
         val name: String,
-        val regex: Regex,
-    )
+        val regexes: List<Regex>,
+    ) {
+        constructor(name: String, regex: Regex) : this(name, listOf(regex))
+    }
 
     data class SpamMatch(
         val isSpam: Boolean,
@@ -20,7 +22,10 @@ object SpamDetector {
     private val rules: List<SpamRule> = listOf(
         SpamRule(
             "Political",
-            Regex("""actblue|\b[a-z0-9-]+pac\.(?:com|org|net)/\S+""", RegexOption.IGNORE_CASE),
+            listOf(
+                Regex("""actblue|\b[a-z0-9-]+pac\.(?:com|org|net)/\S+""", RegexOption.IGNORE_CASE),
+                Regex("""\bPAC\b"""),
+            ),
         ),
         SpamRule(
             "Opt-Out Prompt",
@@ -32,7 +37,7 @@ object SpamDetector {
         SpamRule(
             "Fundraising",
             Regex(
-                """\b(?:chip\s+in|(?:\d{2,4}%|\d+x)\s*match|fec\s+deadline|end[-\s]+of[-\s]+quarter|mid[-\s]+month\s+deadline|urgent\s+match|triple\s+match|quadruple\s+match|grassroots\s+donors|donate\s+any\s+amount)\b""",
+                """\b(?:chip\s+in|(?:\d{2,4}%|\d+x)\s*match|fec\s+deadline|end[-\s]+of[-\s]+quarter|mid[-\s]+month\s+deadline|urgent\s+match|triple\s+match|quadruple\s+match|grassroots\s+donors|donate\s+any\s+amount|make\s+a\s+donation|asking\s+for\s+\$\d+)\b""",
                 RegexOption.IGNORE_CASE,
             ),
         ),
@@ -81,7 +86,7 @@ object SpamDetector {
         }
 
         for (rule in rules) {
-            if (rule.regex.containsMatchIn(text)) {
+            if (rule.regexes.any { it.containsMatchIn(text) }) {
                 return SpamMatch(isSpam = true, matchedRule = rule.name)
             }
         }

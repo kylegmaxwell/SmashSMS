@@ -16,15 +16,19 @@ import com.smashsms.data.QuarantinedMessage
 import com.smashsms.data.RuleStatsTracker
 import com.smashsms.data.SmashSmsDatabase
 import com.smashsms.filter.ContactChecker
+import com.smashsms.filter.RecentMessageScanner
 import com.smashsms.filter.SpamDetector
 import com.smashsms.filter.VerifiedBusinessDetector
+import com.smashsms.shizuku.ShizukuHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
+import kotlin.time.Duration.Companion.milliseconds
 
 class SpamNotificationListenerService : NotificationListenerService() {
 
@@ -126,12 +130,20 @@ class SpamNotificationListenerService : NotificationListenerService() {
                         TAG,
                         "Dismissed Google Messages notification from $displaySender (rule=$matchedRule, hasImage=$hasImage)",
                     )
+                    val timestamp = sbn.postTime.takeIf { it > 0 } ?: System.currentTimeMillis()
                     val newlyLogged = logDismissedNotification(
                         sender = displaySender,
                         body = body,
-                        timestamp = sbn.postTime.takeIf { it > 0 } ?: System.currentTimeMillis(),
+                        timestamp = timestamp,
                         matchedRule = matchedRule,
                     )
+                    if (senderNumber != null || ContactChecker.looksLikePhoneNumber(displaySender)) {
+                        scheduleMmsDeleteIfPresent(
+                            sender = displaySender,
+                            body = body,
+                            timestamp = timestamp,
+                        )
+                    }
                     return true to newlyLogged
                 }
             }
@@ -285,6 +297,51 @@ class SpamNotificationListenerService : NotificationListenerService() {
         }
     }
 
+    private fun scheduleMmsDeleteIfPresent(
+        sender: String,
+        body: String,
+        timestamp: Long,
+    ) {
+        serviceScope.launch {
+            try {
+                delay(MMS_TELEPHONY_WRITE_DELAY)
+                if (!ShizukuHelper.hasPermission()) return@launch
+                val normalizedSender = AllowedSender.normalize(sender)
+                val matchingMmsIds = RecentMessageScanner.findMatchingMmsIdsForSender(
+                    context = applicationContext,
+                    normalizedSender = normalizedSender,
+                    sinceTimestampMs = (timestamp - DEDUP_WINDOW_MS).coerceAtLeast(0L),
+                )
+                if (matchingMmsIds.isEmpty()) return@launch
+                var anyDeleted = false
+                for (mmsId in matchingMmsIds) {
+                    if (ShizukuHelper.deleteMmsById(mmsId)) {
+                        anyDeleted = true
+                    }
+                }
+                if (anyDeleted) {
+                    val dao = SmashSmsDatabase.getInstance(applicationContext).quarantinedMessageDao()
+                    val existing = dao.getRecent(timestamp - DEDUP_WINDOW_MS).firstOrNull {
+                        AllowedSender.normalize(it.sender) == normalizedSender &&
+                            it.body == body &&
+                            !it.deletedFromTelephony
+                    }
+                    if (existing != null) {
+                        dao.updateDeliveryStatus(
+                            id = existing.id,
+                            sender = sender,
+                            source = "MMS",
+                            deletedFromTelephony = true,
+                        )
+                    }
+                    Log.i(TAG, "Deleted MMS from $sender (ids=$matchingMmsIds)")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed delayed MMS deletion check", e)
+            }
+        }
+    }
+
     private fun isSavedContact(senderNumber: String?, senderDisplay: String?): Boolean {
         if (!senderNumber.isNullOrBlank() && ContactChecker.isContact(this, senderNumber)) {
             return true
@@ -316,6 +373,7 @@ class SpamNotificationListenerService : NotificationListenerService() {
         private const val TAG = "SpamNotificationListener"
         private const val GOOGLE_MESSAGES_PACKAGE = "com.google.android.apps.messaging"
         private const val DEDUP_WINDOW_MS = 60_000L
+        private val MMS_TELEPHONY_WRITE_DELAY = 1500.milliseconds
         private val VIBRATION_PATTERN_MS = longArrayOf(0L, 200L, 100L, 200L)
 
         @Volatile
