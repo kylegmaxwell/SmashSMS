@@ -2,11 +2,14 @@ package com.smashsms
 
 import android.app.Notification
 import android.content.Context
+import android.content.Intent
+import android.content.pm.ShortcutInfo
 import android.net.Uri
 import androidx.core.app.NotificationCompat
 import androidx.core.app.Person
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.smashsms.filter.VerifiedBusinessDetector
 import com.smashsms.service.NotificationGatekeeper
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -114,5 +117,36 @@ class NotificationExtractorTest {
     fun returnsNullWhenNotificationHasNoMessageText() {
         val notification = Notification()
         assertNull(NotificationGatekeeper.extractMessageContent(notification))
+    }
+
+    @Test
+    fun extractsMapiConversationKindFromShortcutInfoIntents() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val businessIntent = Intent(Intent.ACTION_MAIN).apply {
+            putExtra(VerifiedBusinessDetector.EXTRA_MAPI_CONVERSATION_KIND, 6)
+        }
+        val businessShortcut = ShortcutInfo.Builder(context, "2067")
+            .setShortLabel("Corner Pharmacy")
+            .setIntent(businessIntent)
+            .build()
+
+        assertEquals(
+            6,
+            VerifiedBusinessDetector.extractMapiConversationKind(businessShortcut),
+        )
+
+        val normalIntent = Intent(Intent.ACTION_MAIN).apply {
+            putExtra(VerifiedBusinessDetector.EXTRA_MAPI_CONVERSATION_KIND, 1)
+        }
+        val normalShortcut = ShortcutInfo.Builder(context, "2061")
+            .setShortLabel("(555) 010-1234")
+            .setIntent(normalIntent)
+            .build()
+
+        assertEquals(
+            1,
+            VerifiedBusinessDetector.extractMapiConversationKind(normalShortcut),
+        )
+        assertNull(VerifiedBusinessDetector.extractMapiConversationKind(null))
     }
 }

@@ -42,6 +42,7 @@ class SpamDetectorTest {
             "Your verification code is 482910.",
             "Please stop by the grocery store on your way home.",
             "Running 10 minutes late!",
+            "We support end to end encryption.",
             "Support the campaign on WinRed right now!",
             "Link from ngpvan.com/xyz",
         )
@@ -58,6 +59,27 @@ class SpamDetectorTest {
         val match = SpamDetector.detect("Donate via ActBlue before the FEC deadline")
         assertTrue(match.isSpam)
         assertEquals("ActBlue", match.matchedRule)
+    }
+
+    @Test
+    fun optOutVariantsAllMapToSingleOptOutPromptRule() {
+        val optOutSamples = listOf(
+            "Urgent alert! End2End",
+            "Text STOP2END to opt out.",
+            "Example Org Stop To End",
+            "Reply STOP to quit receiving alerts.",
+            "Text STOP to unsubscribe",
+            "Txt END",
+        )
+        for (sample in optOutSamples) {
+            val match = SpamDetector.detect(sample)
+            assertTrue("Expected opt-out match for: $sample", match.isSpam)
+            assertEquals("Opt-Out Prompt", match.matchedRule)
+        }
+        assertFalse(SpamDetector.builtInRuleNames().contains("End2End"))
+        assertFalse(SpamDetector.builtInRuleNames().contains("Stop2End"))
+        assertFalse(SpamDetector.builtInRuleNames().contains("Stop to End"))
+        assertFalse(SpamDetector.builtInRuleNames().contains("Reply STOP/END"))
     }
 
     @Test

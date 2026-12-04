@@ -31,6 +31,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Badge
@@ -63,8 +65,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -90,6 +94,7 @@ import com.smashsms.data.RuleManifest
 import com.smashsms.data.RuleStat
 import com.smashsms.data.RuleStatsTracker
 import com.smashsms.data.SmashSmsDatabase
+import com.smashsms.filter.ContactChecker
 import com.smashsms.filter.RecentMessageScanner
 import com.smashsms.filter.SpamDetector
 import com.smashsms.shizuku.ShizukuHelper
@@ -103,6 +108,8 @@ import com.smashsms.ui.theme.ShieldOnGreenContainerDark
 import com.smashsms.ui.theme.ShieldOnGreenContainerLight
 import com.smashsms.ui.theme.SmashSMSTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
@@ -228,6 +235,9 @@ fun SmashSmsScreen() {
     var blockUnknownImages by remember {
         mutableStateOf(FilterPreferences.isBlockUnknownImagesEnabled(context))
     }
+    var allowVerifiedBusinesses by remember {
+        mutableStateOf(FilterPreferences.isAllowVerifiedBusinessesEnabled(context))
+    }
     var selectedTab by rememberSaveable {
         mutableStateOf(
             if (status.runtimePermissionsGranted && status.notificationAccessGranted) {
@@ -317,10 +327,15 @@ fun SmashSmsScreen() {
         allowedSenders = allowedSenders,
         ruleStats = ruleStats,
         blockUnknownImages = blockUnknownImages,
+        allowVerifiedBusinesses = allowVerifiedBusinesses,
         snackbarHostState = snackbarHostState,
         onToggleBlockUnknownImages = { enabled ->
             blockUnknownImages = enabled
             FilterPreferences.setBlockUnknownImagesEnabled(context, enabled)
+        },
+        onToggleAllowVerifiedBusinesses = { enabled ->
+            allowVerifiedBusinesses = enabled
+            FilterPreferences.setAllowVerifiedBusinessesEnabled(context, enabled)
         },
         onRequestRuntimePermissions = {
             runtimePermissionLauncher.launch(REQUIRED_RUNTIME_PERMISSIONS)
@@ -371,10 +386,14 @@ fun SmashSmsScreen() {
                     messageDao.deleteById(message.id)
                     didRestore
                 }
-                val note = if (restored) {
-                    "Allowed ${message.sender} & restored to Messages — add to Contacts there"
-                } else {
-                    "Allowed ${message.sender} — add to Contacts in Google Messages"
+                val isPhoneNumber = ContactChecker.looksLikePhoneNumber(message.sender)
+                val note = when {
+                    restored ->
+                        "Allowed ${message.sender} & restored to Messages — add to Contacts there"
+                    isPhoneNumber ->
+                        "Allowed ${message.sender} — add to Contacts in Google Messages"
+                    else ->
+                        "Allowed ${message.sender} — saved to Allowed Senders"
                 }
                 snackbarHostState.showSnackbar(note)
             }
@@ -476,9 +495,11 @@ internal fun SmashSmsContent(
     allowedSenders: List<AllowedSender>,
     ruleStats: List<RuleStat> = emptyList(),
     blockUnknownImages: Boolean = true,
+    allowVerifiedBusinesses: Boolean = true,
     isScanningRecent: Boolean = false,
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     onToggleBlockUnknownImages: (Boolean) -> Unit = {},
+    onToggleAllowVerifiedBusinesses: (Boolean) -> Unit = {},
     onScanRecentMessages: () -> Unit = {},
     onRequestRuntimePermissions: () -> Unit,
     onOpenNotificationListenerSettings: () -> Unit,
@@ -498,6 +519,34 @@ internal fun SmashSmsContent(
         status.notificationAccessGranted &&
         status.shizukuGranted
     val setupNeedsAttention = !fullyArmed
+
+    val tabs = SmashTab.entries
+    val pagerState = rememberPagerState(
+        initialPage = selectedTab.ordinal,
+        pageCount = { tabs.size },
+    )
+    val latestSelectedTab by rememberUpdatedState(selectedTab)
+    val latestOnSelectTab by rememberUpdatedState(onSelectTab)
+
+    LaunchedEffect(pagerState) {
+        snapshotFlow {
+            if (pagerState.isScrollInProgress) null else pagerState.settledPage
+        }
+            .filterNotNull()
+            .distinctUntilChanged()
+            .collect { page ->
+                val tab = tabs[page]
+                if (tab != latestSelectedTab) {
+                    latestOnSelectTab(tab)
+                }
+            }
+    }
+
+    LaunchedEffect(selectedTab) {
+        if (pagerState.currentPage != selectedTab.ordinal) {
+            pagerState.animateScrollToPage(selectedTab.ordinal)
+        }
+    }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -531,7 +580,7 @@ internal fun SmashSmsContent(
         },
         bottomBar = {
             NavigationBar {
-                SmashTab.entries.forEach { tab ->
+                tabs.forEach { tab ->
                     val showBadge = when (tab) {
                         SmashTab.REVIEW -> messages.isNotEmpty()
                         SmashTab.RULES -> false
@@ -563,39 +612,48 @@ internal fun SmashSmsContent(
             }
         },
     ) { innerPadding ->
-        when (selectedTab) {
-            SmashTab.REVIEW -> ReviewTabContent(
-                innerPadding = innerPadding,
-                status = status,
-                messages = messages,
-                onAllowMessage = onAllowMessage,
-                onDeleteMessage = onDeleteMessage,
-                onClearAll = onClearAll,
-            )
-            SmashTab.RULES -> RulesTabContent(
-                innerPadding = innerPadding,
-                customKeywords = customKeywords,
-                allowedSenders = allowedSenders,
-                ruleStats = ruleStats,
-                blockUnknownImages = blockUnknownImages,
-                onToggleBlockUnknownImages = onToggleBlockUnknownImages,
-                onAddCustomKeyword = onAddCustomKeyword,
-                onToggleCustomKeyword = onToggleCustomKeyword,
-                onDeleteCustomKeyword = onDeleteCustomKeyword,
-                onRemoveAllowedSender = onRemoveAllowedSender,
-                onExportManifest = onExportManifest,
-                onResetRuleStats = onResetRuleStats,
-            )
-            SmashTab.SETUP -> SetupTabContent(
-                innerPadding = innerPadding,
-                status = status,
-                isScanningRecent = isScanningRecent,
-                onScanRecentMessages = onScanRecentMessages,
-                onRequestRuntimePermissions = onRequestRuntimePermissions,
-                onOpenNotificationListenerSettings = onOpenNotificationListenerSettings,
-                onRequestShizukuPermission = onRequestShizukuPermission,
-                onOpenGoogleMessagesNotifications = onOpenGoogleMessagesNotifications,
-            )
+        val totalBlockedCount = remember(ruleStats) { ruleStats.sumOf { it.blockedCount } }
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier.fillMaxSize(),
+        ) { page ->
+            when (tabs[page]) {
+                SmashTab.REVIEW -> ReviewTabContent(
+                    innerPadding = innerPadding,
+                    status = status,
+                    messages = messages,
+                    totalBlockedCount = totalBlockedCount,
+                    onAllowMessage = onAllowMessage,
+                    onDeleteMessage = onDeleteMessage,
+                    onClearAll = onClearAll,
+                )
+                SmashTab.RULES -> RulesTabContent(
+                    innerPadding = innerPadding,
+                    customKeywords = customKeywords,
+                    allowedSenders = allowedSenders,
+                    ruleStats = ruleStats,
+                    blockUnknownImages = blockUnknownImages,
+                    allowVerifiedBusinesses = allowVerifiedBusinesses,
+                    onToggleBlockUnknownImages = onToggleBlockUnknownImages,
+                    onToggleAllowVerifiedBusinesses = onToggleAllowVerifiedBusinesses,
+                    onAddCustomKeyword = onAddCustomKeyword,
+                    onToggleCustomKeyword = onToggleCustomKeyword,
+                    onDeleteCustomKeyword = onDeleteCustomKeyword,
+                    onRemoveAllowedSender = onRemoveAllowedSender,
+                    onExportManifest = onExportManifest,
+                    onResetRuleStats = onResetRuleStats,
+                )
+                SmashTab.SETUP -> SetupTabContent(
+                    innerPadding = innerPadding,
+                    status = status,
+                    isScanningRecent = isScanningRecent,
+                    onScanRecentMessages = onScanRecentMessages,
+                    onRequestRuntimePermissions = onRequestRuntimePermissions,
+                    onOpenNotificationListenerSettings = onOpenNotificationListenerSettings,
+                    onRequestShizukuPermission = onRequestShizukuPermission,
+                    onOpenGoogleMessagesNotifications = onOpenGoogleMessagesNotifications,
+                )
+            }
         }
     }
 }
@@ -605,6 +663,7 @@ private fun ReviewTabContent(
     innerPadding: PaddingValues,
     status: SetupStatus,
     messages: List<QuarantinedMessage>,
+    totalBlockedCount: Int,
     onAllowMessage: (QuarantinedMessage) -> Unit,
     onDeleteMessage: (QuarantinedMessage) -> Unit,
     onClearAll: () -> Unit,
@@ -619,7 +678,8 @@ private fun ReviewTabContent(
         item {
             SmashHeroCard(
                 status = status,
-                smashedCount = messages.size,
+                quarantinedCount = messages.size,
+                totalBlockedCount = totalBlockedCount,
             )
         }
 
@@ -661,13 +721,21 @@ private fun ReviewTabContent(
                     ) {
                         Text(text = "💥", fontSize = 36.sp)
                         Text(
-                            text = "Inbox clean — no spam smashed yet",
+                            text = if (totalBlockedCount > 0) {
+                                "Inbox clean — nothing new"
+                            } else {
+                                "Inbox clean — no spam smashed yet"
+                            },
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                             textAlign = TextAlign.Center,
                         )
                         Text(
-                            text = "No quarantined spam yet. Messages from saved contacts are never filtered.",
+                            text = if (totalBlockedCount > 0) {
+                                "$totalBlockedCount blocked total, 0 waiting for review. Messages from saved contacts and verified businesses are never filtered."
+                            } else {
+                                "No quarantined spam yet. Messages from saved contacts and verified businesses are never filtered."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
@@ -696,7 +764,9 @@ private fun RulesTabContent(
     allowedSenders: List<AllowedSender>,
     ruleStats: List<RuleStat>,
     blockUnknownImages: Boolean,
+    allowVerifiedBusinesses: Boolean,
     onToggleBlockUnknownImages: (Boolean) -> Unit,
+    onToggleAllowVerifiedBusinesses: (Boolean) -> Unit,
     onAddCustomKeyword: (String, Boolean) -> Unit,
     onToggleCustomKeyword: (Long, Boolean) -> Unit,
     onDeleteCustomKeyword: (Long) -> Unit,
@@ -706,7 +776,6 @@ private fun RulesTabContent(
 ) {
     var newKeyword by rememberSaveable { mutableStateOf("") }
     var isRegex by rememberSaveable { mutableStateOf(false) }
-    var testInput by rememberSaveable { mutableStateOf("") }
     val statsByRule = remember(ruleStats) { ruleStats.associateBy { it.ruleName } }
     val totalBlocks = remember(ruleStats) { ruleStats.sumOf { it.blockedCount } }
     val totalOverrides = remember(ruleStats) { ruleStats.sumOf { it.overrideCount } }
@@ -715,10 +784,6 @@ private fun RulesTabContent(
     val trimmedKeyword = newKeyword.trim()
     val invalidRegex = isRegex && trimmedKeyword.isNotEmpty() && !SpamDetector.isValidRegex(trimmedKeyword)
     val canAddKeyword = trimmedKeyword.isNotEmpty() && !invalidRegex
-
-    val testMatch = remember(testInput, customKeywords) {
-        if (testInput.isBlank()) null else SpamDetector.detect(testInput, customKeywords)
-    }
 
     LazyColumn(
         modifier = Modifier
@@ -729,7 +794,7 @@ private fun RulesTabContent(
     ) {
         item {
             Text(
-                text = "Image Filtering",
+                text = "Filtering",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
             )
@@ -766,7 +831,7 @@ private fun RulesTabContent(
                         )
                         if (imageStat != null && (imageStat.blockedCount > 0 || imageStat.overrideCount > 0)) {
                             Text(
-                                text = "${imageStat.blockedCount}💥 ${imageStat.overrideCount}✓",
+                                text = "${imageStat.blockedCount}💥 ${imageStat.overrideCount}📥",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary,
                                 fontWeight = FontWeight.Medium,
@@ -776,6 +841,44 @@ private fun RulesTabContent(
                     Switch(
                         checked = blockUnknownImages,
                         onCheckedChange = onToggleBlockUnknownImages,
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                ),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "Allow Verified Businesses",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "Skip spam filtering for verified RCS businesses and named non-number senders.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = allowVerifiedBusinesses,
+                        onCheckedChange = onToggleAllowVerifiedBusinesses,
                     )
                 }
             }
@@ -905,61 +1008,12 @@ private fun RulesTabContent(
         item {
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Test Filter",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-            )
-        }
-
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                ),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedTextField(
-                        value = testInput,
-                        onValueChange = { testInput = it },
-                        label = { Text("Paste a sample SMS to test") },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (testMatch != null) {
-                        Text(
-                            text = if (testMatch.isSpam) {
-                                "💥 Would smash (${testMatch.matchedRule})"
-                            } else {
-                                "✓ Clean — would not be blocked"
-                            },
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (testMatch.isSpam) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
-                    }
-                }
-            }
-        }
-
-        item {
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
                 text = "Allowed Senders (${allowedSenders.size})",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
             )
             Text(
-                text = "Senders allowed from Review so you can add them to Contacts in Google Messages.",
+                text = "Senders allowed from Review (phone numbers or business names) bypass filtering.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -1066,7 +1120,7 @@ private fun RulesTabContent(
                 SpamDetector.builtInRuleNames().forEach { ruleName ->
                     val stat = statsByRule[ruleName]
                     val chipLabel = if (stat != null && (stat.blockedCount > 0 || stat.overrideCount > 0)) {
-                        "$ruleName • ${stat.blockedCount}💥 ${stat.overrideCount}✓"
+                        "$ruleName • ${stat.blockedCount}💥 ${stat.overrideCount}📥"
                     } else {
                         ruleName
                     }
@@ -1252,8 +1306,10 @@ private fun ProtectionPill(fullyArmed: Boolean) {
 @Composable
 private fun SmashHeroCard(
     status: SetupStatus,
-    smashedCount: Int,
+    quarantinedCount: Int,
+    totalBlockedCount: Int,
 ) {
+    val effectiveTotalBlocked = maxOf(quarantinedCount, totalBlockedCount)
     val gradient = Brush.linearGradient(
         colors = listOf(
             MaterialTheme.colorScheme.primaryContainer,
@@ -1295,17 +1351,17 @@ private fun SmashHeroCard(
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
-                            text = if (smashedCount == 0) {
-                                "Ready to Smash Spam"
-                            } else {
-                                "$smashedCount Spam Smashed"
+                            text = when {
+                                effectiveTotalBlocked == 0 -> "Ready to Smash Spam"
+                                quarantinedCount == 0 -> "$effectiveTotalBlocked Blocked • Nothing New"
+                                else -> "$effectiveTotalBlocked Spam Smashed"
                             },
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                         )
                         Text(
-                            text = "Silently blocks spam from non-contacts while keeping saved contacts safe.",
+                            text = "Silently blocks spam from unknown senders while keeping contacts and verified businesses safe.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
                         )

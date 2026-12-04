@@ -6,8 +6,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
 import com.smashsms.data.AllowedSender
 import com.smashsms.data.CustomKeyword
 import com.smashsms.data.QuarantinedMessage
@@ -122,6 +127,7 @@ class MainActivityUiTest {
         var exported = false
         var resetStats = false
         var blockUnknownImages by mutableStateOf(true)
+        var allowVerifiedBusinesses by mutableStateOf(true)
         var currentTab by mutableStateOf(SmashTab.REVIEW)
 
         composeRule.setContent {
@@ -146,7 +152,9 @@ class MainActivityUiTest {
                         RuleStat(ruleName = "ActBlue", blockedCount = 3, overrideCount = 1),
                     ),
                     blockUnknownImages = blockUnknownImages,
+                    allowVerifiedBusinesses = allowVerifiedBusinesses,
                     onToggleBlockUnknownImages = { blockUnknownImages = it },
+                    onToggleAllowVerifiedBusinesses = { allowVerifiedBusinesses = it },
                     onRequestRuntimePermissions = {},
                     onOpenNotificationListenerSettings = {},
                     onRequestShizukuPermission = {},
@@ -164,8 +172,14 @@ class MainActivityUiTest {
             }
         }
 
+        composeRule.onNodeWithText("5 Blocked • Nothing New").assertDoesNotExist()
+        composeRule.onNodeWithText("3 Blocked • Nothing New").assertIsDisplayed()
+        composeRule.onNodeWithText("Inbox clean — nothing new").assertIsDisplayed()
+
         composeRule.onNodeWithText("Rules").performClick()
         composeRule.onNodeWithText("Block Unknown Images").assertIsDisplayed()
+        composeRule.onNodeWithText("Allow Verified Businesses").assertIsDisplayed()
+        composeRule.onNodeWithText("Test Filter").assertDoesNotExist()
         composeRule.onNodeWithText("Custom Block Keywords").assertIsDisplayed()
         composeRule.onNodeWithText("crypto giveaway").assertIsDisplayed()
 
@@ -173,12 +187,20 @@ class MainActivityUiTest {
         composeRule.onNodeWithText("Add Keyword").performClick()
         assertEquals("solar rebate", addedKeyword)
 
-        composeRule.onNodeWithText("3 blocks • 1 overrides • 1 custom patterns").assertIsDisplayed()
-        composeRule.onNodeWithText("Export Manifest").performClick()
+        composeRule.onNodeWithText("3 blocks • 1 overrides • 1 custom patterns")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeRule.onNodeWithText("Export Manifest")
+            .performScrollTo()
+            .performClick()
         assertTrue(exported)
 
-        composeRule.onNodeWithText("Reset Stats").performClick()
+        composeRule.onNodeWithText("Reset Stats")
+            .performScrollTo()
+            .performClick()
         assertTrue(resetStats)
+
+        composeRule.onNodeWithText("ActBlue • 3💥 1📥").assertExists()
     }
 
     @Test
@@ -224,5 +246,61 @@ class MainActivityUiTest {
         composeRule.onNodeWithText("Scan Last 24 Hours").performClick()
         assertTrue(scanClicked)
         composeRule.onNodeWithText("Scanning Last 24 Hours…").assertIsDisplayed()
+    }
+
+    @Test
+    fun swipingLeftAndRightSwitchesBetweenReviewRulesAndSetupTabs() {
+        var currentTab by mutableStateOf(SmashTab.REVIEW)
+
+        composeRule.setContent {
+            SmashSMSTheme {
+                SmashSmsContent(
+                    status = SetupStatus(
+                        runtimePermissionsGranted = true,
+                        notificationAccessGranted = true,
+                        shizukuRunning = true,
+                        shizukuGranted = true,
+                    ),
+                    selectedTab = currentTab,
+                    onSelectTab = { currentTab = it },
+                    messages = emptyList(),
+                    customKeywords = emptyList(),
+                    allowedSenders = emptyList(),
+                    onRequestRuntimePermissions = {},
+                    onOpenNotificationListenerSettings = {},
+                    onRequestShizukuPermission = {},
+                    onOpenGoogleMessagesNotifications = {},
+                    onAllowMessage = {},
+                    onDeleteMessage = {},
+                    onClearAll = {},
+                    onAddCustomKeyword = { _, _ -> },
+                    onToggleCustomKeyword = { _, _ -> },
+                    onDeleteCustomKeyword = {},
+                    onRemoveAllowedSender = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Ready to Smash Spam").assertIsDisplayed()
+
+        composeRule.onRoot().performTouchInput { swipeLeft() }
+        composeRule.waitForIdle()
+        assertEquals(SmashTab.RULES, currentTab)
+        composeRule.onNodeWithText("Allow Verified Businesses").assertIsDisplayed()
+
+        composeRule.onRoot().performTouchInput { swipeLeft() }
+        composeRule.waitForIdle()
+        assertEquals(SmashTab.SETUP, currentTab)
+        composeRule.onNodeWithText("Setup & Permissions").assertIsDisplayed()
+
+        composeRule.onRoot().performTouchInput { swipeRight() }
+        composeRule.waitForIdle()
+        assertEquals(SmashTab.RULES, currentTab)
+        composeRule.onNodeWithText("Block Unknown Images").assertIsDisplayed()
+
+        composeRule.onRoot().performTouchInput { swipeRight() }
+        composeRule.waitForIdle()
+        assertEquals(SmashTab.REVIEW, currentTab)
+        composeRule.onNodeWithText("Ready to Smash Spam").assertIsDisplayed()
     }
 }

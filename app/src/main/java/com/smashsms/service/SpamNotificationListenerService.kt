@@ -17,6 +17,7 @@ import com.smashsms.data.RuleStatsTracker
 import com.smashsms.data.SmashSmsDatabase
 import com.smashsms.filter.ContactChecker
 import com.smashsms.filter.SpamDetector
+import com.smashsms.filter.VerifiedBusinessDetector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -89,8 +90,20 @@ class SpamNotificationListenerService : NotificationListenerService() {
             ?: return false to false
         val (senderDisplay, senderNumber, body, latestSignature, hasImage) = extracted
         val isContact = isSavedContact(senderNumber, senderDisplay)
+        val isVerifiedBusiness = if (!isContact &&
+            FilterPreferences.isAllowVerifiedBusinessesEnabled(applicationContext)
+        ) {
+            val mapiConversationKind = extractMapiConversationKind(sbn.key)
+            VerifiedBusinessDetector.isVerifiedBusiness(
+                senderNumber = senderNumber,
+                senderDisplay = senderDisplay,
+                mapiConversationKind = mapiConversationKind,
+            )
+        } else {
+            false
+        }
 
-        if (!isContact) {
+        if (!isContact && !isVerifiedBusiness) {
             val db = SmashSmsDatabase.getInstance(applicationContext)
             val allowedSenders = db.allowedSenderDao().getAll()
             val isAllowed = allowedSenders.any {
@@ -285,6 +298,13 @@ class SpamNotificationListenerService : NotificationListenerService() {
             }
         }
         return false
+    }
+
+    private fun extractMapiConversationKind(key: String): Int? {
+        val rankingMap = currentRanking ?: return null
+        val ranking = Ranking()
+        if (!rankingMap.getRanking(key, ranking)) return null
+        return VerifiedBusinessDetector.extractMapiConversationKind(ranking.conversationShortcutInfo)
     }
 
     data class NotificationSweepResult(

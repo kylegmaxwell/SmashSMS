@@ -19,17 +19,13 @@ object SpamDetector {
 
     private val rules: List<SpamRule> = listOf(
         SpamRule("ActBlue", Regex("actblue", RegexOption.IGNORE_CASE)),
-        SpamRule("End2End", Regex("""\bend\s*2\s*end\b""", RegexOption.IGNORE_CASE)),
-        SpamRule("Stop2End", Regex("""\bstop\s*2\s*end\b""", RegexOption.IGNORE_CASE)),
-        SpamRule("Stop to End", Regex("""\bstop\s+to\s+end\b""", RegexOption.IGNORE_CASE)),
         SpamRule(
             "Opt-Out Prompt",
             Regex(
-                """\b(?:(?:reply|txt|text)\s+)?(?:stop|end)\s+to\s+(?:opt[\s-]*out|quit|cancel|unsubscribe|end)\b""",
+                """\b(?:end\s*2\s*end|stop\s*2\s*end|stop\s+to\s+end|(?:(?:reply|txt|text)\s+)?(?:stop\s+to\s+(?:opt[\s-]*out|quit|cancel|unsubscribe|end)|end\s+to\s+(?:opt[\s-]*out|quit|cancel|unsubscribe))|(?:reply|txt|text)\s+(?:stop|end))\b""",
                 RegexOption.IGNORE_CASE,
             ),
         ),
-        SpamRule("Reply STOP/END", Regex("""\b(?:reply|txt|text)\s+(?:stop|end)\b""", RegexOption.IGNORE_CASE)),
         SpamRule("Chip In", Regex("""\bchip\s+in\b""", RegexOption.IGNORE_CASE)),
         SpamRule("Match Multiplier", Regex("""\b(?:\d{2,4}%|\d+x)\s*match\b""", RegexOption.IGNORE_CASE)),
         SpamRule("FEC Deadline", Regex("""\bfec\s+deadline\b""", RegexOption.IGNORE_CASE)),
