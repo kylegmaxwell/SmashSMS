@@ -1,12 +1,17 @@
 package com.smashsms.receiver
 
+import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.provider.Telephony
 import android.util.Log
+import androidx.core.content.ContextCompat
+import com.smashsms.data.AllowedSender
 import com.smashsms.data.FilterPreferences
 import com.smashsms.data.QuarantinedMessage
+import com.smashsms.data.RuleStatsTracker
 import com.smashsms.data.SmashSmsDatabase
 import com.smashsms.filter.ContactChecker
 import com.smashsms.filter.SpamDetector
@@ -18,11 +23,19 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.time.Duration.Companion.milliseconds
 
 class SmsReceiver : BroadcastReceiver() {
 
     private data class CandidateSms(
+        val sender: String,
+        val body: String,
+        val timestamp: Long,
+    )
+
+    internal data class TelephonySmsRow(
+        val id: Long,
         val sender: String,
         val body: String,
         val timestamp: Long,
@@ -64,7 +77,7 @@ class SmsReceiver : BroadcastReceiver() {
         scope.launch {
             try {
                 val db = SmashSmsDatabase.getInstance(appContext)
-                com.smashsms.data.RuleStatsTracker.syncVersionIfNeeded(appContext, db)
+                RuleStatsTracker.syncVersionIfNeeded(appContext, db)
                 val allowedSenders = db.allowedSenderDao().getAll()
                 val customKeywords = db.customKeywordDao().getEnabled()
                 val allowVerifiedBusinesses = FilterPreferences.isAllowVerifiedBusinessesEnabled(appContext)
@@ -92,11 +105,39 @@ class SmsReceiver : BroadcastReceiver() {
                 delay(TELEPHONY_WRITE_DELAY)
                 val dao = db.quarantinedMessageDao()
                 val ruleStatDao = db.ruleStatDao()
+                val shizukuAvailable = ShizukuHelper.hasPermission()
+
                 for ((item, matchedRule) in spamMatches) {
-                    val deleted = ShizukuHelper.deleteSmsByAddress(item.sender)
-                    val normalizedSender = com.smashsms.data.AllowedSender.normalize(item.sender)
+                    val deleted = if (shizukuAvailable) {
+                        var matchingIds = findMatchingSmsIds(
+                            context = appContext,
+                            sender = item.sender,
+                            body = item.body,
+                            timestampMs = item.timestamp,
+                        )
+                        if (matchingIds.isEmpty()) {
+                            delay(TELEPHONY_RETRY_DELAY)
+                            matchingIds = findMatchingSmsIds(
+                                context = appContext,
+                                sender = item.sender,
+                                body = item.body,
+                                timestampMs = item.timestamp,
+                            )
+                        }
+                        var anyDeleted = false
+                        for (smsId in matchingIds) {
+                            if (ShizukuHelper.deleteSmsById(smsId)) {
+                                anyDeleted = true
+                            }
+                        }
+                        anyDeleted
+                    } else {
+                        false
+                    }
+
+                    val normalizedSender = AllowedSender.normalize(item.sender)
                     val existing = dao.getRecent(item.timestamp - DEDUP_WINDOW_MS).firstOrNull {
-                        com.smashsms.data.AllowedSender.normalize(it.sender) == normalizedSender &&
+                        AllowedSender.normalize(it.sender) == normalizedSender &&
                             it.body == item.body
                     }
                     if (existing != null) {
@@ -133,9 +174,86 @@ class SmsReceiver : BroadcastReceiver() {
         }
     }
 
+    private fun findMatchingSmsIds(
+        context: Context,
+        sender: String,
+        body: String,
+        timestampMs: Long,
+    ): List<Long> {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return emptyList()
+        }
+        val rows = mutableListOf<TelephonySmsRow>()
+        val minDate = (timestampMs - MATCH_WINDOW_MS).coerceAtLeast(0L)
+        try {
+            context.contentResolver.query(
+                Telephony.Sms.Inbox.CONTENT_URI,
+                arrayOf(
+                    Telephony.Sms._ID,
+                    Telephony.Sms.ADDRESS,
+                    Telephony.Sms.BODY,
+                    Telephony.Sms.DATE,
+                ),
+                "${Telephony.Sms.DATE} >= ?",
+                arrayOf(minDate.toString()),
+                "${Telephony.Sms.DATE} DESC",
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(Telephony.Sms._ID)
+                val addrIdx = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
+                val bodyIdx = cursor.getColumnIndex(Telephony.Sms.BODY)
+                val dateIdx = cursor.getColumnIndex(Telephony.Sms.DATE)
+                while (cursor.moveToNext()) {
+                    val id = if (idIdx >= 0) cursor.getLong(idIdx) else continue
+                    val addr = if (addrIdx >= 0) cursor.getString(addrIdx).orEmpty() else ""
+                    val msgBody = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty() else ""
+                    val date = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
+                    rows += TelephonySmsRow(
+                        id = id,
+                        sender = addr,
+                        body = msgBody,
+                        timestamp = date,
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed querying newly arrived SMS by ID", e)
+        }
+        return selectMatchingSmsIds(
+            rows = rows,
+            targetSender = sender,
+            targetBody = body,
+            targetTimestampMs = timestampMs,
+        )
+    }
+
     companion object {
         private const val TAG = "SmsReceiver"
         private const val DEDUP_WINDOW_MS = 15_000L
+        internal const val MATCH_WINDOW_MS = 120_000L
         private val TELEPHONY_WRITE_DELAY = 1500.milliseconds
+        private val TELEPHONY_RETRY_DELAY = 1500.milliseconds
+
+        internal fun selectMatchingSmsIds(
+            rows: List<TelephonySmsRow>,
+            targetSender: String,
+            targetBody: String,
+            targetTimestampMs: Long,
+            windowMs: Long = MATCH_WINDOW_MS,
+        ): List<Long> {
+            val targetKey = AllowedSender.normalize(targetSender)
+            return rows.filter { row ->
+                val rowKey = AllowedSender.normalize(row.sender)
+                val senderMatches = if (targetKey.isNotEmpty() && rowKey.isNotEmpty()) {
+                    rowKey == targetKey
+                } else {
+                    row.sender.trim().equals(targetSender.trim(), ignoreCase = true)
+                }
+                senderMatches &&
+                    row.body == targetBody &&
+                    abs(row.timestamp - targetTimestampMs) <= windowMs
+            }.map { it.id }
+        }
     }
 }

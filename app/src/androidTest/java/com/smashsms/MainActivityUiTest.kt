@@ -5,6 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
@@ -15,10 +16,12 @@ import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
 import com.smashsms.data.AllowedSender
 import com.smashsms.data.CustomKeyword
+import com.smashsms.data.MmsMediaBackup
 import com.smashsms.data.QuarantinedMessage
 import com.smashsms.data.RuleStat
 import com.smashsms.ui.theme.SmashSMSTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -118,7 +121,158 @@ class MainActivityUiTest {
         assertEquals("+15550192834", allowedSender)
 
         composeRule.onNodeWithText("Clear All").performClick()
+        composeRule.onNodeWithText("Clear all quarantined messages?").assertIsDisplayed()
+        composeRule.onNodeWithText("Cancel").performClick()
+        assertFalse(cleared)
+
+        composeRule.onNodeWithText("Clear All").performClick()
+        composeRule.onNodeWithText("Delete All").performClick()
         assertTrue(cleared)
+    }
+
+    @Test
+    fun reviewTabDisplaysQuarantinedMmsImagePreviewAndAllowsRestore() {
+        val bitmap = android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.ARGB_8888)
+        val tempFile = java.io.File.createTempFile("ui_mms_preview_", ".png")
+        try {
+            tempFile.outputStream().use { out ->
+                bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+            }
+            var allowedMessage: QuarantinedMessage? = null
+            val mmsSample = QuarantinedMessage(
+                id = 2L,
+                sender = "+15550104321",
+                body = "[Image attachment]",
+                timestamp = 1_700_000_000_000L,
+                matchedRule = "Unknown Image",
+                source = "MMS",
+                deletedFromTelephony = true,
+                mediaPath = tempFile.absolutePath,
+                mediaMimeType = "image/png",
+            )
+
+            composeRule.setContent {
+                SmashSMSTheme {
+                    SmashSmsContent(
+                        status = SetupStatus(
+                            runtimePermissionsGranted = true,
+                            notificationAccessGranted = true,
+                            shizukuRunning = true,
+                            shizukuGranted = true,
+                        ),
+                        selectedTab = SmashTab.REVIEW,
+                        onSelectTab = {},
+                        messages = listOf(mmsSample),
+                        customKeywords = emptyList(),
+                        allowedSenders = emptyList(),
+                        onRequestRuntimePermissions = {},
+                        onOpenNotificationListenerSettings = {},
+                        onRequestShizukuPermission = {},
+                        onOpenGoogleMessagesNotifications = {},
+                        onAllowMessage = { allowedMessage = it },
+                        onDeleteMessage = {},
+                        onClearAll = {},
+                        onAddCustomKeyword = { _, _ -> },
+                        onToggleCustomKeyword = { _, _ -> },
+                        onDeleteCustomKeyword = {},
+                        onRemoveAllowedSender = {},
+                    )
+                }
+            }
+
+            composeRule.onNodeWithText("+15550104321").assertIsDisplayed()
+            composeRule.onNodeWithText("Unknown Image").assertIsDisplayed()
+            composeRule.onNodeWithText("MMS • Deleted").assertIsDisplayed()
+            composeRule.onNodeWithText("[Image attachment]").assertIsDisplayed()
+            composeRule.onNodeWithContentDescription("Quarantined image attachment").assertDoesNotExist()
+            composeRule.onNodeWithText("View Image").assertIsDisplayed().performClick()
+            composeRule.onNodeWithContentDescription("Quarantined image attachment").assertIsDisplayed()
+            composeRule.onNodeWithText("Hide Image").assertIsDisplayed()
+
+            composeRule.onNodeWithText("[Image attachment]").performClick()
+            composeRule.onNodeWithContentDescription("Quarantined image attachment").assertDoesNotExist()
+            composeRule.onNodeWithText("View Image").assertIsDisplayed()
+
+            composeRule.onNodeWithText("Allow & Restore").performClick()
+            assertEquals(mmsSample.id, allowedMessage?.id)
+            assertEquals("image/png", allowedMessage?.mediaMimeType)
+        } finally {
+            bitmap.recycle()
+            tempFile.delete()
+        }
+    }
+
+    @Test
+    fun reviewTabTogglesMultipleBackedUpMmsImages() {
+        val bitmap = android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.ARGB_8888)
+        val backupDir = java.nio.file.Files.createTempDirectory("ui_multi_mms_").toFile()
+        try {
+            val img1 = java.io.File(backupDir, "part_0.png")
+            val img2 = java.io.File(backupDir, "part_1.png")
+            img1.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            img2.outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+            val manifest = MmsMediaBackup.MmsBackupManifest(
+                sender = "+15550107777",
+                addresses = listOf(MmsMediaBackup.BackedUpAddress(address = "+15550107777", type = 137)),
+                parts = listOf(
+                    MmsMediaBackup.BackedUpPart(0, "image/png", 0, "", "", "", null, img1.name),
+                    MmsMediaBackup.BackedUpPart(1, "image/png", 0, "", "", "", null, img2.name),
+                ),
+            )
+            java.io.File(backupDir, "manifest.txt").writeText(manifest.serialize(), Charsets.UTF_8)
+
+            val mmsSample = QuarantinedMessage(
+                id = 3L,
+                sender = "+15550107777",
+                body = "[Image attachment]",
+                timestamp = 1_700_000_000_000L,
+                matchedRule = "Unknown Image",
+                source = "MMS",
+                deletedFromTelephony = true,
+                mediaPath = img1.absolutePath,
+                mediaMimeType = "image/png",
+                mmsBackupPath = backupDir.absolutePath,
+            )
+
+            composeRule.setContent {
+                SmashSMSTheme {
+                    SmashSmsContent(
+                        status = SetupStatus(
+                            runtimePermissionsGranted = true,
+                            notificationAccessGranted = true,
+                            shizukuRunning = true,
+                            shizukuGranted = true,
+                        ),
+                        selectedTab = SmashTab.REVIEW,
+                        onSelectTab = {},
+                        messages = listOf(mmsSample),
+                        customKeywords = emptyList(),
+                        allowedSenders = emptyList(),
+                        onRequestRuntimePermissions = {},
+                        onOpenNotificationListenerSettings = {},
+                        onRequestShizukuPermission = {},
+                        onOpenGoogleMessagesNotifications = {},
+                        onAllowMessage = {},
+                        onDeleteMessage = {},
+                        onClearAll = {},
+                        onAddCustomKeyword = { _, _ -> },
+                        onToggleCustomKeyword = { _, _ -> },
+                        onDeleteCustomKeyword = {},
+                        onRemoveAllowedSender = {},
+                    )
+                }
+            }
+
+            composeRule.onNodeWithContentDescription("Quarantined image attachment 1").assertDoesNotExist()
+            composeRule.onNodeWithContentDescription("Quarantined image attachment 2").assertDoesNotExist()
+            composeRule.onNodeWithText("View 2 Images").assertIsDisplayed().performClick()
+            composeRule.onNodeWithContentDescription("Quarantined image attachment 1").assertIsDisplayed()
+            composeRule.onNodeWithContentDescription("Quarantined image attachment 2").assertIsDisplayed()
+            composeRule.onNodeWithText("Hide Images").assertIsDisplayed()
+        } finally {
+            bitmap.recycle()
+            backupDir.deleteRecursively()
+        }
     }
 
     @Test
@@ -175,7 +329,7 @@ class MainActivityUiTest {
         composeRule.onNodeWithText("3 Blocked • Nothing New").assertDoesNotExist()
         composeRule.onNodeWithText("Ready to Smash Spam").assertIsDisplayed()
         composeRule.onNodeWithText("Inbox clean — nothing new").assertIsDisplayed()
-        composeRule.onNodeWithText("3 blocked total, 0 waiting for review. Messages from saved contacts and verified businesses are never filtered.").assertIsDisplayed()
+        composeRule.onNodeWithText("2 blocked, 1 restored, 0 waiting for review. Messages from saved contacts and verified businesses are never filtered.").assertIsDisplayed()
 
         composeRule.onNodeWithText("Rules").performClick()
         composeRule.onNodeWithText("Block Unknown Images").assertIsDisplayed()

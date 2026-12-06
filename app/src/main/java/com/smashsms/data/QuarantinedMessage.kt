@@ -12,4 +12,7 @@ data class QuarantinedMessage(
     val matchedRule: String,
     val source: String,
     val deletedFromTelephony: Boolean,
+    val mediaPath: String? = null,
+    val mediaMimeType: String? = null,
+    val mmsBackupPath: String? = null,
 )

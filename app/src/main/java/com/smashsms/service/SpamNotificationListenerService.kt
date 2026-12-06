@@ -12,6 +12,7 @@ import android.service.notification.StatusBarNotification
 import android.util.Log
 import com.smashsms.data.AllowedSender
 import com.smashsms.data.FilterPreferences
+import com.smashsms.data.MmsMediaBackup
 import com.smashsms.data.QuarantinedMessage
 import com.smashsms.data.RuleStatsTracker
 import com.smashsms.data.SmashSmsDatabase
@@ -314,7 +315,11 @@ class SpamNotificationListenerService : NotificationListenerService() {
                 )
                 if (matchingMmsIds.isEmpty()) return@launch
                 var anyDeleted = false
+                var backedUpMms: MmsMediaBackup.BackedUpMms? = null
                 for (mmsId in matchingMmsIds) {
+                    if (backedUpMms == null) {
+                        backedUpMms = MmsMediaBackup.backupFullMms(applicationContext, mmsId, sender)
+                    }
                     if (ShizukuHelper.deleteMmsById(mmsId)) {
                         anyDeleted = true
                     }
@@ -332,9 +337,24 @@ class SpamNotificationListenerService : NotificationListenerService() {
                             sender = sender,
                             source = "MMS",
                             deletedFromTelephony = true,
+                            mediaPath = backedUpMms?.primaryImagePath,
+                            mediaMimeType = backedUpMms?.primaryImageMimeType,
+                            mmsBackupPath = backedUpMms?.backupDirPath,
+                        )
+                    } else {
+                        MmsMediaBackup.deleteMessageMedia(
+                            context = applicationContext,
+                            mediaPath = backedUpMms?.primaryImagePath,
+                            mmsBackupPath = backedUpMms?.backupDirPath,
                         )
                     }
                     Log.i(TAG, "Deleted MMS from $sender (ids=$matchingMmsIds)")
+                } else {
+                    MmsMediaBackup.deleteMessageMedia(
+                        context = applicationContext,
+                        mediaPath = backedUpMms?.primaryImagePath,
+                        mmsBackupPath = backedUpMms?.backupDirPath,
+                    )
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Failed delayed MMS deletion check", e)

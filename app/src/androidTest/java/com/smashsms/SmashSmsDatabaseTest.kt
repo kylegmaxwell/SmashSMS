@@ -86,6 +86,37 @@ class SmashSmsDatabaseTest {
     }
 
     @Test
+    fun updateDeliveryStatusPersistsMmsMediaMetadata() = runBlocking {
+        val initial = QuarantinedMessage(
+            sender = "+15550103333",
+            body = "[Image attachment]",
+            timestamp = 30_000L,
+            matchedRule = "Unknown Image",
+            source = "Notification",
+            deletedFromTelephony = false,
+        )
+        dao.insert(initial)
+        val inserted = dao.observeAll().first().single()
+
+        dao.updateDeliveryStatus(
+            id = inserted.id,
+            sender = "+15550103333",
+            source = "MMS",
+            deletedFromTelephony = true,
+            mediaPath = "/data/user/0/com.smashsms/files/quarantined_media/mms_1_1000/part_0.jpg",
+            mediaMimeType = "image/jpeg",
+            mmsBackupPath = "/data/user/0/com.smashsms/files/quarantined_media/mms_1_1000",
+        )
+
+        val updated = dao.observeAll().first().single()
+        assertEquals("MMS", updated.source)
+        assertTrue(updated.deletedFromTelephony)
+        assertEquals("/data/user/0/com.smashsms/files/quarantined_media/mms_1_1000/part_0.jpg", updated.mediaPath)
+        assertEquals("image/jpeg", updated.mediaMimeType)
+        assertEquals("/data/user/0/com.smashsms/files/quarantined_media/mms_1_1000", updated.mmsBackupPath)
+    }
+
+    @Test
     fun customKeywordsAndAllowedSendersCrud() = runBlocking {
         val kwId = keywordDao.insert(CustomKeyword(keyword = "crypto giveaway"))
         assertEquals(1, keywordDao.getEnabled().size)

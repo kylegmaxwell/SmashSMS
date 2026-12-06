@@ -10,6 +10,7 @@ import androidx.core.content.ContextCompat
 import com.smashsms.data.AllowedSender
 import com.smashsms.data.CustomKeyword
 import com.smashsms.data.FilterPreferences
+import com.smashsms.data.MmsMediaBackup
 import com.smashsms.data.QuarantinedMessage
 import com.smashsms.data.RuleStatsTracker
 import com.smashsms.data.SmashSmsDatabase
@@ -191,6 +192,11 @@ object RecentMessageScanner {
                     when (decision) {
                         is ScanDecision.QuarantineNew -> {
                             val item = decision.candidate
+                            val backedUpMms = if (shizukuAvailable && item.isMms) {
+                                MmsMediaBackup.backupFullMms(context, item.id, item.sender)
+                            } else {
+                                null
+                            }
                             val deleted = if (shizukuAvailable) {
                                 if (item.isMms) {
                                     ShizukuHelper.deleteMmsById(item.id)
@@ -200,6 +206,14 @@ object RecentMessageScanner {
                             } else {
                                 false
                             }
+                            if (!deleted && backedUpMms != null) {
+                                MmsMediaBackup.deleteMessageMedia(
+                                    context = context,
+                                    mediaPath = backedUpMms.primaryImagePath,
+                                    mmsBackupPath = backedUpMms.backupDirPath,
+                                )
+                            }
+                            val persistedMms = if (deleted) backedUpMms else null
                             dao.insert(
                                 QuarantinedMessage(
                                     sender = item.sender,
@@ -208,6 +222,9 @@ object RecentMessageScanner {
                                     matchedRule = decision.matchedRule,
                                     source = SOURCE_SCAN_24H,
                                     deletedFromTelephony = deleted,
+                                    mediaPath = persistedMms?.primaryImagePath,
+                                    mediaMimeType = persistedMms?.primaryImageMimeType,
+                                    mmsBackupPath = persistedMms?.backupDirPath,
                                 ),
                             )
                             ruleStatDao.incrementBlocked(decision.matchedRule, item.timestamp)
@@ -217,6 +234,11 @@ object RecentMessageScanner {
                         is ScanDecision.DeleteExistingOnly -> {
                             if (shizukuAvailable) {
                                 val item = decision.candidate
+                                val backedUpMms = if (item.isMms) {
+                                    MmsMediaBackup.backupFullMms(context, item.id, item.sender)
+                                } else {
+                                    null
+                                }
                                 val deleted = if (item.isMms) {
                                     ShizukuHelper.deleteMmsById(item.id)
                                 } else {
@@ -228,8 +250,17 @@ object RecentMessageScanner {
                                         sender = item.sender,
                                         source = decision.existing.source,
                                         deletedFromTelephony = true,
+                                        mediaPath = backedUpMms?.primaryImagePath,
+                                        mediaMimeType = backedUpMms?.primaryImageMimeType,
+                                        mmsBackupPath = backedUpMms?.backupDirPath,
                                     )
                                     deletedCount++
+                                } else if (backedUpMms != null) {
+                                    MmsMediaBackup.deleteMessageMedia(
+                                        context = context,
+                                        mediaPath = backedUpMms.primaryImagePath,
+                                        mmsBackupPath = backedUpMms.backupDirPath,
+                                    )
                                 }
                             }
                         }

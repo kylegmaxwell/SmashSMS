@@ -24,7 +24,10 @@ interface QuarantinedMessageDao {
 
     @Query(
         "UPDATE quarantined_messages " +
-            "SET sender = :sender, source = :source, deletedFromTelephony = :deletedFromTelephony " +
+            "SET sender = :sender, source = :source, deletedFromTelephony = :deletedFromTelephony, " +
+            "mediaPath = COALESCE(:mediaPath, mediaPath), " +
+            "mediaMimeType = COALESCE(:mediaMimeType, mediaMimeType), " +
+            "mmsBackupPath = COALESCE(:mmsBackupPath, mmsBackupPath) " +
             "WHERE id = :id"
     )
     suspend fun updateDeliveryStatus(
@@ -32,6 +35,9 @@ interface QuarantinedMessageDao {
         sender: String,
         source: String,
         deletedFromTelephony: Boolean,
+        mediaPath: String? = null,
+        mediaMimeType: String? = null,
+        mmsBackupPath: String? = null,
     )
 
     @Query("DELETE FROM quarantined_messages WHERE id = :id")

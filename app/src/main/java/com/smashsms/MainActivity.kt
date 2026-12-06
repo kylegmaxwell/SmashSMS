@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.os.Bundle
 import android.provider.Settings
 import android.provider.Telephony
@@ -13,7 +14,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +29,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -35,6 +39,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
@@ -49,8 +54,10 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -63,6 +70,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -74,6 +82,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -89,6 +100,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.smashsms.data.AllowedSender
 import com.smashsms.data.CustomKeyword
 import com.smashsms.data.FilterPreferences
+import com.smashsms.data.MmsMediaBackup
 import com.smashsms.data.QuarantinedMessage
 import com.smashsms.data.RuleManifest
 import com.smashsms.data.RuleStat
@@ -97,6 +109,7 @@ import com.smashsms.data.SmashSmsDatabase
 import com.smashsms.filter.ContactChecker
 import com.smashsms.filter.RecentMessageScanner
 import com.smashsms.filter.SpamDetector
+import com.smashsms.shizuku.MessageRestoreCoordinator
 import com.smashsms.shizuku.ShizukuHelper
 import com.smashsms.ui.theme.OptionalAmberContainerDark
 import com.smashsms.ui.theme.OptionalAmberContainerLight
@@ -113,6 +126,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+import java.io.File
 import java.text.DateFormat
 import java.util.Date
 
@@ -232,6 +246,10 @@ fun SmashSmsScreen() {
 
     var status by remember { mutableStateOf(readSetupStatus(context)) }
     var isScanningRecent by remember { mutableStateOf(false) }
+    var pendingDeleteIds by remember { mutableStateOf(emptySet<Long>()) }
+    val visibleQuarantinedMessages = remember(quarantinedMessages, pendingDeleteIds) {
+        quarantinedMessages.filterNot { it.id in pendingDeleteIds }
+    }
     var blockUnknownImages by remember {
         mutableStateOf(FilterPreferences.isBlockUnknownImagesEnabled(context))
     }
@@ -328,7 +346,7 @@ fun SmashSmsScreen() {
         status = status,
         selectedTab = selectedTab,
         onSelectTab = { selectedTab = it },
-        messages = quarantinedMessages,
+        messages = visibleQuarantinedMessages,
         customKeywords = customKeywords,
         allowedSenders = allowedSenders,
         ruleStats = ruleStats,
@@ -372,30 +390,62 @@ fun SmashSmsScreen() {
         },
         onAllowMessage = { message ->
             coroutineScope.launch {
-                val restored = withContext(Dispatchers.IO) {
-                    RuleStatsTracker.syncVersionIfNeeded(context, db)
-                    val key = AllowedSender.normalize(message.sender)
-                    allowedDao.deleteByNormalizedKey(key)
-                    allowedDao.insert(AllowedSender(sender = message.sender))
-                    ruleStatDao.incrementOverride(message.matchedRule)
-                    val needsRestore = message.deletedFromTelephony ||
-                        (message.source == "SMS" && !isSmsPresentInTelephony(context, message.sender, message.body))
-                    val didRestore = if (needsRestore) {
-                        ShizukuHelper.restoreSmsToInbox(
-                            sender = message.sender,
-                            body = message.body,
-                            timestamp = message.timestamp,
-                        )
-                    } else {
-                        false
-                    }
-                    messageDao.deleteById(message.id)
-                    didRestore
+                val outcome = withContext(Dispatchers.IO) {
+                    MessageRestoreCoordinator.allowAndRestore(
+                        message = message,
+                        isSmsPresentInTelephony = {
+                            isSmsPresentInTelephony(context, message.sender, message.body)
+                        },
+                        allowSenderAndIncrementOverride = {
+                            RuleStatsTracker.syncVersionIfNeeded(context, db)
+                            val key = AllowedSender.normalize(message.sender)
+                            allowedDao.deleteByNormalizedKey(key)
+                            allowedDao.insert(AllowedSender(sender = message.sender))
+                            ruleStatDao.incrementOverride(message.matchedRule)
+                        },
+                        restoreFullMms = { backupDirPath ->
+                            ShizukuHelper.restoreFullMmsToInbox(
+                                context = context,
+                                sender = message.sender,
+                                timestamp = message.timestamp,
+                                backupDirPath = backupDirPath,
+                            )
+                        },
+                        restoreMms = { mediaFile, mimeType ->
+                            ShizukuHelper.restoreMmsToInbox(
+                                context = context,
+                                sender = message.sender,
+                                body = message.body,
+                                timestamp = message.timestamp,
+                                mediaFile = mediaFile,
+                                mediaMimeType = mimeType,
+                            )
+                        },
+                        restoreSms = {
+                            ShizukuHelper.restoreSmsToInbox(
+                                sender = message.sender,
+                                body = message.body,
+                                timestamp = message.timestamp,
+                            )
+                        },
+                        deleteQuarantinedMessage = {
+                            messageDao.deleteById(message.id)
+                        },
+                        deleteBackedUpMedia = { mediaPath, mmsBackupPath ->
+                            MmsMediaBackup.deleteMessageMedia(
+                                context = context,
+                                mediaPath = mediaPath,
+                                mmsBackupPath = mmsBackupPath,
+                            )
+                        },
+                    )
                 }
                 val isPhoneNumber = ContactChecker.looksLikePhoneNumber(message.sender)
                 val note = when {
-                    restored ->
+                    outcome.restored ->
                         "Allowed ${message.sender} & restored to Messages — add to Contacts there"
+                    outcome.needsRestore ->
+                        "Allowed ${message.sender}, but restore to Messages failed — kept in Review"
                     isPhoneNumber ->
                         "Allowed ${message.sender} — add to Contacts in Google Messages"
                     else ->
@@ -405,13 +455,39 @@ fun SmashSmsScreen() {
             }
         },
         onDeleteMessage = { message ->
-            coroutineScope.launch(Dispatchers.IO) {
-                messageDao.deleteById(message.id)
+            pendingDeleteIds = pendingDeleteIds + message.id
+            coroutineScope.launch {
+                MessageRestoreCoordinator.performDeferredDelete(
+                    showUndoSnackbar = {
+                        val result = snackbarHostState.showSnackbar(
+                            message = "Deleted message from ${message.sender}",
+                            actionLabel = "Undo",
+                            withDismissAction = true,
+                            duration = SnackbarDuration.Short,
+                        )
+                        result == SnackbarResult.ActionPerformed
+                    },
+                    onUndo = {
+                        pendingDeleteIds = pendingDeleteIds - message.id
+                    },
+                    onCommitDelete = {
+                        messageDao.deleteById(message.id)
+                        MmsMediaBackup.deleteMessageMedia(
+                            context = context,
+                            mediaPath = message.mediaPath,
+                            mmsBackupPath = message.mmsBackupPath,
+                        )
+                        pendingDeleteIds = pendingDeleteIds - message.id
+                    },
+                )
             }
         },
         onClearAll = {
+            pendingDeleteIds = emptySet()
+            snackbarHostState.currentSnackbarData?.dismiss()
             coroutineScope.launch(Dispatchers.IO) {
                 messageDao.clearAll()
+                MmsMediaBackup.clearAllMedia(context)
             }
         },
         onAddCustomKeyword = { keyword, isRegex ->
@@ -619,6 +695,7 @@ internal fun SmashSmsContent(
         },
     ) { innerPadding ->
         val totalBlockedCount = remember(ruleStats) { ruleStats.sumOf { it.blockedCount } }
+        val totalOverrideCount = remember(ruleStats) { ruleStats.sumOf { it.overrideCount } }
         HorizontalPager(
             state = pagerState,
             modifier = Modifier.fillMaxSize(),
@@ -629,6 +706,7 @@ internal fun SmashSmsContent(
                     status = status,
                     messages = messages,
                     totalBlockedCount = totalBlockedCount,
+                    totalOverrideCount = totalOverrideCount,
                     onAllowMessage = onAllowMessage,
                     onDeleteMessage = onDeleteMessage,
                     onClearAll = onClearAll,
@@ -670,10 +748,39 @@ private fun ReviewTabContent(
     status: SetupStatus,
     messages: List<QuarantinedMessage>,
     totalBlockedCount: Int,
+    totalOverrideCount: Int,
     onAllowMessage: (QuarantinedMessage) -> Unit,
     onDeleteMessage: (QuarantinedMessage) -> Unit,
     onClearAll: () -> Unit,
 ) {
+    var showClearAllDialog by remember { mutableStateOf(false) }
+    if (showClearAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearAllDialog = false },
+            title = { Text("Clear all quarantined messages?") },
+            text = {
+                Text(
+                    "This will permanently delete all ${messages.size} quarantined messages and any saved MMS attachments from SmashSMS.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearAllDialog = false
+                        onClearAll()
+                    },
+                ) {
+                    Text("Delete All")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearAllDialog = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -701,7 +808,7 @@ private fun ReviewTabContent(
                     fontWeight = FontWeight.Bold,
                 )
                 if (messages.isNotEmpty()) {
-                    TextButton(onClick = onClearAll) {
+                    TextButton(onClick = { showClearAllDialog = true }) {
                         Text("Clear All")
                     }
                 }
@@ -725,8 +832,9 @@ private fun ReviewTabContent(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text(text = "💥", fontSize = 36.sp)
+                        val hasHistory = totalBlockedCount > 0 || totalOverrideCount > 0
                         Text(
-                            text = if (totalBlockedCount > 0) {
+                            text = if (hasHistory) {
                                 "Inbox clean — nothing new"
                             } else {
                                 "Inbox clean — no spam smashed yet"
@@ -736,11 +844,10 @@ private fun ReviewTabContent(
                             textAlign = TextAlign.Center,
                         )
                         Text(
-                            text = if (totalBlockedCount > 0) {
-                                "$totalBlockedCount blocked total, 0 waiting for review. Messages from saved contacts and verified businesses are never filtered."
-                            } else {
-                                "No quarantined spam yet. Messages from saved contacts and verified businesses are never filtered."
-                            },
+                            text = formatReviewEmptySummary(
+                                totalBlockedCount = totalBlockedCount,
+                                totalOverrideCount = totalOverrideCount,
+                            ),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
@@ -1515,6 +1622,18 @@ private fun QuarantinedMessageCard(
         DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
             .format(Date(message.timestamp))
     }
+    val imageFiles by produceState(
+        initialValue = emptyList<File>(),
+        key1 = message.mmsBackupPath,
+        key2 = message.mediaPath,
+        key3 = message.mediaMimeType,
+    ) {
+        value = withContext(Dispatchers.IO) {
+            resolveBackedUpImageFiles(message)
+        }
+    }
+    var showImages by rememberSaveable(message.id) { mutableStateOf(false) }
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -1530,6 +1649,13 @@ private fun QuarantinedMessageCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .then(
+                    if (imageFiles.isNotEmpty()) {
+                        Modifier.clickable { showImages = !showImages }
+                    } else {
+                        Modifier
+                    },
+                )
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1596,23 +1722,160 @@ private fun QuarantinedMessageCard(
                 color = MaterialTheme.colorScheme.onSurface,
             )
 
+            val previewBitmaps by produceState(
+                initialValue = emptyList<ImageBitmap>(),
+                key1 = showImages,
+                key2 = imageFiles,
+            ) {
+                value = if (!showImages || imageFiles.isEmpty()) {
+                    emptyList()
+                } else {
+                    withContext(Dispatchers.IO) {
+                        imageFiles.mapNotNull { file ->
+                            decodeSampledImageBitmap(file.absolutePath)
+                        }
+                    }
+                }
+            }
+            if (showImages && previewBitmaps.isNotEmpty()) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    previewBitmaps.forEachIndexed { index, bitmap ->
+                        Image(
+                            bitmap = bitmap,
+                            contentDescription = if (previewBitmaps.size == 1) {
+                                "Quarantined image attachment"
+                            } else {
+                                "Quarantined image attachment ${index + 1}"
+                            },
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 260.dp)
+                                .clip(RoundedCornerShape(12.dp)),
+                        )
+                    }
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(onClick = onDelete) {
-                    Text("Delete")
+                if (imageFiles.isNotEmpty()) {
+                    val toggleLabel = when {
+                        showImages && imageFiles.size == 1 -> "Hide Image"
+                        showImages -> "Hide Images"
+                        imageFiles.size == 1 -> "View Image"
+                        else -> "View ${imageFiles.size} Images"
+                    }
+                    TextButton(
+                        onClick = { showImages = !showImages },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = toggleLabel,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 }
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.weight(1f))
+                TextButton(
+                    onClick = onDelete,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text = "Delete",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+                Spacer(modifier = Modifier.width(4.dp))
                 OutlinedButton(
                     onClick = onAllow,
                     shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                 ) {
-                    Text(if (canRestoreToInbox) "Allow & Restore" else "Allow")
+                    Text(
+                        text = if (canRestoreToInbox) "Allow & Restore" else "Allow",
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
         }
+    }
+}
+
+internal fun formatReviewEmptySummary(
+    totalBlockedCount: Int,
+    totalOverrideCount: Int,
+): String {
+    if (totalBlockedCount <= 0 && totalOverrideCount <= 0) {
+        return "No quarantined spam yet. Messages from saved contacts and verified businesses are never filtered."
+    }
+    val netBlockedCount = (totalBlockedCount - totalOverrideCount).coerceAtLeast(0)
+    return if (totalOverrideCount > 0) {
+        "$netBlockedCount blocked, $totalOverrideCount restored, 0 waiting for review. Messages from saved contacts and verified businesses are never filtered."
+    } else {
+        "$netBlockedCount blocked, 0 waiting for review. Messages from saved contacts and verified businesses are never filtered."
+    }
+}
+
+internal fun resolveBackedUpImageFiles(message: QuarantinedMessage): List<File> {
+    val backupPath = message.mmsBackupPath
+    if (!backupPath.isNullOrBlank()) {
+        val loaded = MmsMediaBackup.loadManifest(backupPath)
+        if (loaded != null) {
+            val (dir, manifest) = loaded
+            val fromManifest = manifest.parts.mapNotNull { part ->
+                val fileName = part.fileName ?: return@mapNotNull null
+                if (!part.contentType.startsWith("image/", ignoreCase = true)) return@mapNotNull null
+                val file = File(dir, fileName)
+                if (file.isFile) file else null
+            }
+            if (fromManifest.isNotEmpty()) {
+                return fromManifest
+            }
+        }
+    }
+    val mediaPath = message.mediaPath
+    if (!mediaPath.isNullOrBlank()) {
+        val mime = message.mediaMimeType
+        if (mime.isNullOrBlank() || mime.startsWith("image/", ignoreCase = true)) {
+            val file = File(mediaPath)
+            if (file.isFile) {
+                return listOf(file)
+            }
+        }
+    }
+    return emptyList()
+}
+
+private fun decodeSampledImageBitmap(path: String): ImageBitmap? {
+    val maxDimensionPx = 720
+    return try {
+        val file = File(path)
+        if (!file.isFile) return null
+        val boundsOptions = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        BitmapFactory.decodeFile(path, boundsOptions)
+        val width = boundsOptions.outWidth
+        val height = boundsOptions.outHeight
+        if (width <= 0 || height <= 0) return null
+        var inSampleSize = 1
+        while (width / inSampleSize > maxDimensionPx || height / inSampleSize > maxDimensionPx) {
+            inSampleSize *= 2
+        }
+        val decodeOptions = BitmapFactory.Options().apply {
+            this.inSampleSize = inSampleSize
+        }
+        BitmapFactory.decodeFile(path, decodeOptions)?.asImageBitmap()
+    } catch (_: Exception) {
+        null
     }
 }
 
