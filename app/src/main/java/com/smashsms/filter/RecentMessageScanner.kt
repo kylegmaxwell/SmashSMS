@@ -7,6 +7,7 @@ import android.net.Uri
 import android.provider.Telephony
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.smashsms.data.AllowedKeyword
 import com.smashsms.data.AllowedSender
 import com.smashsms.data.CustomKeyword
 import com.smashsms.data.FilterPreferences
@@ -75,6 +76,7 @@ object RecentMessageScanner {
         blockUnknownImages: Boolean = false,
         allowVerifiedBusinesses: Boolean = false,
         dedupWindowMs: Long = DEDUP_WINDOW_MS,
+        allowedKeywords: List<AllowedKeyword> = emptyList(),
     ): List<ScanDecision> {
         val decisions = mutableListOf<ScanDecision>()
         val seenInBatch = existingQuarantined.toMutableList()
@@ -105,7 +107,9 @@ object RecentMessageScanner {
 
             if (allowedSenders.any { it.matches(sender) }) continue
 
-            val match = SpamDetector.detect(rawBody, customKeywords)
+            if (SpamDetector.isAllowedByKeyword(rawBody, sender, allowedKeywords)) continue
+
+            val match = SpamDetector.detect(rawBody, customKeywords, allowedKeywords)
             val matchedRule = when {
                 match.isSpam -> match.matchedRule ?: "Unknown"
                 blockUnknownImages && candidate.hasImage && candidate.allowUnknownImageBlock ->
@@ -115,7 +119,7 @@ object RecentMessageScanner {
 
             val existing = seenInBatch.firstOrNull {
                 AllowedSender.normalize(it.sender) == normalizedSender &&
-                    it.body == body &&
+                    it.body.trim() == body.trim() &&
                     abs(it.timestamp - candidate.timestamp) <= dedupWindowMs
             }
 
@@ -173,6 +177,7 @@ object RecentMessageScanner {
                 val dao = db.quarantinedMessageDao()
                 val ruleStatDao = db.ruleStatDao()
                 val allowedSenders = db.allowedSenderDao().getAll()
+                val allowedKeywords = db.allowedKeywordDao().getEnabled()
                 val customKeywords = db.customKeywordDao().getEnabled()
                 val existingRecent = dao.getRecent((cutoffTimestamp - DEDUP_WINDOW_MS).coerceAtLeast(0L))
                 val blockUnknownImages = FilterPreferences.isBlockUnknownImagesEnabled(context)
@@ -186,6 +191,7 @@ object RecentMessageScanner {
                     isContact = { sender -> ContactChecker.isContact(context, sender) },
                     blockUnknownImages = blockUnknownImages,
                     allowVerifiedBusinesses = allowVerifiedBusinesses,
+                    allowedKeywords = allowedKeywords,
                 )
 
                 for (decision in decisions) {

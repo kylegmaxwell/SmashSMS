@@ -79,6 +79,7 @@ class SmsReceiver : BroadcastReceiver() {
                 val db = SmashSmsDatabase.getInstance(appContext)
                 RuleStatsTracker.syncVersionIfNeeded(appContext, db)
                 val allowedSenders = db.allowedSenderDao().getAll()
+                val allowedKeywords = db.allowedKeywordDao().getEnabled()
                 val customKeywords = db.customKeywordDao().getEnabled()
                 val allowVerifiedBusinesses = FilterPreferences.isAllowVerifiedBusinessesEnabled(appContext)
 
@@ -94,7 +95,10 @@ class SmsReceiver : BroadcastReceiver() {
                     if (allowedSenders.any { it.matches(candidate.sender) }) {
                         return@mapNotNull null
                     }
-                    val match = SpamDetector.detect(candidate.body, customKeywords)
+                    if (SpamDetector.isAllowedByKeyword(candidate.body, candidate.sender, allowedKeywords)) {
+                        return@mapNotNull null
+                    }
+                    val match = SpamDetector.detect(candidate.body, customKeywords, allowedKeywords)
                     if (!match.isSpam) return@mapNotNull null
                     candidate to (match.matchedRule ?: "Unknown")
                 }
@@ -138,7 +142,7 @@ class SmsReceiver : BroadcastReceiver() {
                     val normalizedSender = AllowedSender.normalize(item.sender)
                     val existing = dao.getRecent(item.timestamp - DEDUP_WINDOW_MS).firstOrNull {
                         AllowedSender.normalize(it.sender) == normalizedSender &&
-                            it.body == item.body
+                            it.body.trim() == item.body.trim()
                     }
                     if (existing != null) {
                         dao.updateDeliveryStatus(

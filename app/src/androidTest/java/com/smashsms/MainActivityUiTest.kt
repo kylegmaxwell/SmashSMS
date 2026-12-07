@@ -14,6 +14,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
+import com.smashsms.data.AllowedKeyword
 import com.smashsms.data.AllowedSender
 import com.smashsms.data.CustomKeyword
 import com.smashsms.data.MmsMediaBackup
@@ -335,12 +336,7 @@ class MainActivityUiTest {
         composeRule.onNodeWithText("Block Unknown Images").assertIsDisplayed()
         composeRule.onNodeWithText("Allow Verified Businesses").assertIsDisplayed()
         composeRule.onNodeWithText("Test Filter").assertDoesNotExist()
-        composeRule.onNodeWithText("Custom Block Keywords").assertIsDisplayed()
-        composeRule.onNodeWithText("crypto giveaway").assertIsDisplayed()
-
-        composeRule.onNodeWithText("Block keyword or phrase").performTextInput("solar rebate")
-        composeRule.onNodeWithText("Add Keyword").performClick()
-        assertEquals("solar rebate", addedKeyword)
+        composeRule.onNodeWithText("Custom Block Keywords (1)").assertDoesNotExist()
 
         composeRule.onNodeWithText("3 blocks • 1 overrides • 1 custom patterns")
             .performScrollTo()
@@ -356,6 +352,23 @@ class MainActivityUiTest {
         assertTrue(resetStats)
 
         composeRule.onNodeWithText("Political • 3💥 1📥").assertExists()
+
+        composeRule.onNodeWithText("Keywords").performClick()
+        composeRule.onNodeWithText("Custom Allow Keywords (0)").assertIsDisplayed()
+        composeRule.onNodeWithText("Custom Block Keywords (1)")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeRule.onNodeWithText("crypto giveaway")
+            .performScrollTo()
+            .assertIsDisplayed()
+
+        composeRule.onNodeWithText("Block keyword or phrase")
+            .performScrollTo()
+            .performTextInput("solar rebate")
+        composeRule.onNodeWithText("Add Keyword")
+            .performScrollTo()
+            .performClick()
+        assertEquals("solar rebate", addedKeyword)
     }
 
     @Test
@@ -404,7 +417,7 @@ class MainActivityUiTest {
     }
 
     @Test
-    fun swipingLeftAndRightSwitchesBetweenReviewRulesAndSetupTabs() {
+    fun swipingLeftAndRightSwitchesAcrossAllTabs() {
         var currentTab by mutableStateOf(SmashTab.REVIEW)
 
         composeRule.setContent {
@@ -445,8 +458,18 @@ class MainActivityUiTest {
 
         composeRule.onRoot().performTouchInput { swipeLeft() }
         composeRule.waitForIdle()
+        assertEquals(SmashTab.KEYWORDS, currentTab)
+        composeRule.onNodeWithText("Custom Allow Keywords (0)").assertIsDisplayed()
+
+        composeRule.onRoot().performTouchInput { swipeLeft() }
+        composeRule.waitForIdle()
         assertEquals(SmashTab.SETUP, currentTab)
         composeRule.onNodeWithText("Setup & Permissions").assertIsDisplayed()
+
+        composeRule.onRoot().performTouchInput { swipeRight() }
+        composeRule.waitForIdle()
+        assertEquals(SmashTab.KEYWORDS, currentTab)
+        composeRule.onNodeWithText("Custom Block Keywords (0)").assertIsDisplayed()
 
         composeRule.onRoot().performTouchInput { swipeRight() }
         composeRule.waitForIdle()
@@ -501,5 +524,124 @@ class MainActivityUiTest {
             .assertIsDisplayed()
             .performClick()
         assertEquals(7L, removedId)
+    }
+
+    @Test
+    fun keywordsTabAddsAndDisplaysAllowKeyword() {
+        var addedAllowKeyword: String? = null
+
+        composeRule.setContent {
+            SmashSMSTheme {
+                SmashSmsContent(
+                    status = SetupStatus(
+                        runtimePermissionsGranted = true,
+                        notificationAccessGranted = true,
+                        shizukuRunning = true,
+                        shizukuGranted = true,
+                    ),
+                    selectedTab = SmashTab.KEYWORDS,
+                    onSelectTab = {},
+                    messages = emptyList(),
+                    customKeywords = emptyList(),
+                    allowedKeywords = listOf(AllowedKeyword(id = 1L, keyword = "appointment")),
+                    allowedSenders = emptyList(),
+                    onRequestRuntimePermissions = {},
+                    onOpenNotificationListenerSettings = {},
+                    onRequestShizukuPermission = {},
+                    onOpenGoogleMessagesNotifications = {},
+                    onAllowMessage = {},
+                    onDeleteMessage = {},
+                    onClearAll = {},
+                    onAddCustomKeyword = { _, _ -> },
+                    onToggleCustomKeyword = { _, _ -> },
+                    onDeleteCustomKeyword = {},
+                    onAddAllowedKeyword = { kw, _ -> addedAllowKeyword = kw },
+                    onRemoveAllowedSender = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Custom Allow Keywords (1)")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeRule.onNodeWithText("appointment")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeRule.onNodeWithText("Allow keyword or phrase")
+            .performScrollTo()
+            .performTextInput("dentist")
+        composeRule.onNodeWithText("Add Allow Keyword")
+            .performScrollTo()
+            .performClick()
+        assertEquals("dentist", addedAllowKeyword)
+    }
+
+    @Test
+    fun reviewTabShowsClearAndRetryButtonsForAllowedAndRestoredMessages() {
+        var retriedId: Long? = null
+        var clearedId: Long? = null
+        val restoredMsg = QuarantinedMessage(
+            id = 21L,
+            sender = "Corner Dental",
+            body = "Confirming your Tuesday cleaning. Reply STOP to end.",
+            timestamp = 1_700_000_000_000L,
+            matchedRule = "Opt-Out Prompt",
+            source = "SMS",
+            deletedFromTelephony = true,
+            allowed = true,
+            restored = true,
+        )
+        val failedMsg = QuarantinedMessage(
+            id = 22L,
+            sender = "+15550108888",
+            body = "Reminder: appointment tomorrow. Reply STOP to end.",
+            timestamp = 1_699_999_000_000L,
+            matchedRule = "Opt-Out Prompt",
+            source = "SMS",
+            deletedFromTelephony = true,
+            allowed = true,
+            restored = false,
+        )
+
+        composeRule.setContent {
+            SmashSMSTheme {
+                SmashSmsContent(
+                    status = SetupStatus(
+                        runtimePermissionsGranted = true,
+                        notificationAccessGranted = true,
+                        shizukuRunning = true,
+                        shizukuGranted = true,
+                    ),
+                    selectedTab = SmashTab.REVIEW,
+                    onSelectTab = {},
+                    messages = listOf(restoredMsg, failedMsg),
+                    customKeywords = emptyList(),
+                    allowedSenders = emptyList(),
+                    onRequestRuntimePermissions = {},
+                    onOpenNotificationListenerSettings = {},
+                    onRequestShizukuPermission = {},
+                    onOpenGoogleMessagesNotifications = {},
+                    onAllowMessage = { retriedId = it.id },
+                    onDeleteMessage = {},
+                    onClearMessage = { clearedId = it.id },
+                    onClearAll = {},
+                    onAddCustomKeyword = { _, _ -> },
+                    onToggleCustomKeyword = { _, _ -> },
+                    onDeleteCustomKeyword = {},
+                    onRemoveAllowedSender = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Allowed • Restored").assertIsDisplayed()
+        composeRule.onNodeWithText("Allowed • Restore Failed").performScrollTo().assertIsDisplayed()
+
+        composeRule.onAllNodes(androidx.compose.ui.test.hasText("Clear"))[0].performClick()
+        assertEquals(21L, clearedId)
+
+        composeRule.onAllNodes(androidx.compose.ui.test.hasText("Retry Restore"))[1]
+            .performScrollTo()
+            .performClick()
+        assertEquals(22L, retriedId)
     }
 }

@@ -40,6 +40,13 @@ interface QuarantinedMessageDao {
         mmsBackupPath: String? = null,
     )
 
+    @Query("UPDATE quarantined_messages SET allowed = :allowed, restored = :restored WHERE id = :id")
+    suspend fun updateAllowAndRestoreState(
+        id: Long,
+        allowed: Boolean,
+        restored: Boolean,
+    )
+
     @Query("DELETE FROM quarantined_messages WHERE id = :id")
     suspend fun deleteById(id: Long)
 

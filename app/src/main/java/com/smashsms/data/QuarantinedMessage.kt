@@ -15,4 +15,6 @@ data class QuarantinedMessage(
     val mediaPath: String? = null,
     val mediaMimeType: String? = null,
     val mmsBackupPath: String? = null,
+    val allowed: Boolean = false,
+    val restored: Boolean = false,
 )

@@ -19,15 +19,15 @@ internal object MessageRestoreCoordinator {
         restoreFullMms: (backupDirPath: String) -> Boolean = { false },
         restoreMms: (mediaFile: File, mimeType: String) -> Boolean,
         restoreSms: () -> Boolean,
-        deleteQuarantinedMessage: suspend () -> Unit,
-        deleteBackedUpMedia: (mediaPath: String?, mmsBackupPath: String?) -> Unit,
+        markAllowedAndRestored: suspend (allowed: Boolean, restored: Boolean) -> Unit = { _, _ -> },
     ): RestoreOutcome {
-        allowSenderAndIncrementOverride()
+        if (!message.allowed) {
+            allowSenderAndIncrementOverride()
+        }
         val needsRestore = message.deletedFromTelephony ||
             (message.source == "SMS" && !isSmsPresentInTelephony())
         if (!needsRestore) {
-            deleteQuarantinedMessage()
-            deleteBackedUpMedia(message.mediaPath, message.mmsBackupPath)
+            markAllowedAndRestored(true, false)
             return RestoreOutcome(needsRestore = false, restored = false)
         }
 
@@ -50,10 +50,7 @@ internal object MessageRestoreCoordinator {
             else -> restoreSms()
         }
 
-        if (didRestore) {
-            deleteQuarantinedMessage()
-            deleteBackedUpMedia(mediaPath, mmsBackupPath)
-        }
+        markAllowedAndRestored(true, didRestore)
         return RestoreOutcome(needsRestore = true, restored = didRestore)
     }
 

@@ -256,6 +256,121 @@ class ShizukuHelperTest {
     }
 
     @Test
+    fun isCommandOutputSuccessfulRejectsContentCliZeroExitErrors() {
+        val insertCmd = arrayOf("content", "insert", "--uri", "content://sms/inbox")
+        assertTrue(
+            ShizukuHelper.isCommandOutputSuccessful(
+                cmd = insertCmd,
+                exitCode = 0,
+                stdout = "Row: 0 uri=content://sms/42\n",
+                stderr = "",
+            ),
+        )
+        assertEquals(42L, ShizukuHelper.parseInsertedRowId("Row: 0 uri=content://sms/42\n"))
+
+        assertFalse(
+            ShizukuHelper.isCommandOutputSuccessful(
+                cmd = insertCmd,
+                exitCode = 0,
+                stdout = "Error while accessing provider:sms\njava.lang.SecurityException: Permission Denial",
+                stderr = "",
+            ),
+        )
+        assertFalse(
+            ShizukuHelper.isCommandOutputSuccessful(
+                cmd = insertCmd,
+                exitCode = 0,
+                stdout = "[ERROR] Unsupported argument: foo",
+                stderr = "",
+            ),
+        )
+        assertFalse(
+            ShizukuHelper.isCommandOutputSuccessful(
+                cmd = insertCmd,
+                exitCode = 0,
+                stdout = "Row: 0 uri=null\n",
+                stderr = "",
+            ),
+        )
+        assertFalse(
+            ShizukuHelper.isCommandOutputSuccessful(
+                cmd = insertCmd,
+                exitCode = 0,
+                stdout = "",
+                stderr = "",
+            ),
+        )
+    }
+
+    @Test
+    fun restoreSmsWithBridgeRetriesWithoutSubIdAndVerifiesInboxPresence() {
+        val bridge = FakeSmsRestoreBridge(failWithSubId = true, presentInInbox = true)
+        val restored = ShizukuHelper.restoreSmsWithBridge(
+            sender = "+15550101234",
+            body = "Appointment reminder\nReply STOP to end",
+            timestampMs = 1_700_000_000_000L,
+            bridge = bridge,
+            nowMs = 1_700_001_000_000L,
+        )
+
+        assertTrue(restored)
+        assertEquals(2, bridge.insertAttempts)
+        assertEquals(1, bridge.insertedRows.size)
+        assertEquals("7", bridge.insertedRows.single()["thread_id"])
+        assertEquals("Appointment reminder Reply STOP to end", bridge.insertedRows.single()["body"])
+    }
+
+    @Test
+    fun restoreSmsWithBridgeReturnsFalseWhenInboxVerificationFails() {
+        val bridge = FakeSmsRestoreBridge(failWithSubId = false, presentInInbox = false)
+        val restored = ShizukuHelper.restoreSmsWithBridge(
+            sender = "+15550101234",
+            body = "Appointment reminder",
+            timestampMs = 1_700_000_000_000L,
+            bridge = bridge,
+            nowMs = 1_700_001_000_000L,
+        )
+
+        assertFalse(restored)
+    }
+
+    @Test
+    fun restoreFullMmsWithBridgeRollsBackWhenInboxVerificationFails() {
+        val bridge = FakeMmsRestoreBridge(verifyInInbox = false)
+        val manifest = com.smashsms.data.MmsMediaBackup.MmsBackupManifest(
+            sender = "+15550101234",
+            addresses = listOf(
+                com.smashsms.data.MmsMediaBackup.BackedUpAddress("+15550101234", type = 137),
+            ),
+            parts = listOf(
+                com.smashsms.data.MmsMediaBackup.BackedUpPart(
+                    seq = 0,
+                    contentType = "text/plain",
+                    charset = 106,
+                    name = "text_0.txt",
+                    contentId = "<text_0>",
+                    contentLocation = "text_0.txt",
+                    text = "Corner Dental reminder",
+                    fileName = null,
+                ),
+            ),
+        )
+
+        val restored = ShizukuHelper.restoreFullMmsWithBridge(
+            sender = "+15550101234",
+            timestampMs = 1_700_000_000_000L,
+            manifest = manifest,
+            partBytesByFileName = emptyMap(),
+            bridge = bridge,
+            nowMs = 1_700_002_000_000L,
+            messageId = "smashsms-full-restore-rollback",
+        )
+
+        assertFalse(restored)
+        assertTrue(bridge.mmsRows.isEmpty())
+    }
+
+    @Test
     fun restoreFullMmsWithBridgeRestoresGroupAddressesAndMultipleAttachments() {
         val bridge = FakeMmsRestoreBridge()
         val manifest = com.smashsms.data.MmsMediaBackup.MmsBackupManifest(
@@ -325,8 +440,56 @@ class ShizukuHelperTest {
         assertArrayEquals(vidBytes, bridge.writtenBytesByPart[parts[2]["_id"]!!.toLong()])
     }
 
+    private class FakeSmsRestoreBridge(
+        private val failWithSubId: Boolean = false,
+        private val presentInInbox: Boolean = true,
+    ) : ShizukuHelper.SmsRestoreBridge {
+        var insertAttempts = 0
+        val insertedRows = mutableListOf<Map<String, String>>()
+
+        override fun hasPermission(): Boolean = true
+        override fun ensureWriteSmsAppOp(): Boolean = true
+        override fun defaultSmsSubId(): Int = 2
+
+        override fun runCommand(
+            cmd: Array<String>,
+            actionLabel: String,
+        ): ShizukuHelper.ShizukuCommandResult {
+            val op = cmd.getOrNull(1)
+            val uri = cmd.dropWhile { it != "--uri" }.getOrNull(1).orEmpty()
+            return when {
+                op == "query" && uri.startsWith("content://mms-sms/threadID") ->
+                    ShizukuHelper.ShizukuCommandResult(success = true, stdout = "Row: 0 _id=7\n")
+
+                op == "insert" && uri == "content://sms/inbox" -> {
+                    insertAttempts++
+                    val binds = parseCommandBinds(cmd)
+                    if (failWithSubId && binds.containsKey("sub_id")) {
+                        ShizukuHelper.ShizukuCommandResult(success = false, stderr = "sub_id rejected")
+                    } else {
+                        insertedRows += binds
+                        ShizukuHelper.ShizukuCommandResult(
+                            success = true,
+                            stdout = "Row: 0 uri=content://sms/${insertedRows.size}\n",
+                        )
+                    }
+                }
+
+                else -> ShizukuHelper.ShizukuCommandResult(success = false)
+            }
+        }
+
+        override fun isSmsInInbox(
+            smsId: Long?,
+            sender: String,
+            body: String,
+            minTimestampMs: Long,
+        ): Boolean = presentInInbox
+    }
+
     private class FakeMmsRestoreBridge(
         private val failOnWrite: Boolean = false,
+        private val verifyInInbox: Boolean = true,
     ) : ShizukuHelper.MmsRestoreBridge {
         private var nextMmsId = 1L
         private var nextPartId = 10L
@@ -338,6 +501,7 @@ class ShizukuHelperTest {
         override fun hasPermission(): Boolean = true
         override fun ensureWriteSmsAppOp(): Boolean = true
         override fun defaultSmsSubId(): Int = 2
+        override fun isMmsInInbox(mmsId: Long): Boolean = verifyInInbox
 
         override fun runCommand(
             cmd: Array<String>,
@@ -346,7 +510,7 @@ class ShizukuHelperTest {
         ): ShizukuHelper.ShizukuCommandResult {
             val op = cmd.getOrNull(1)
             val uri = cmd.dropWhile { it != "--uri" }.getOrNull(1).orEmpty()
-            val binds = parseBinds(cmd)
+            val binds = parseCommandBinds(cmd)
 
             return when {
                 op == "query" && uri.startsWith("content://mms-sms/threadID") ->
@@ -355,7 +519,10 @@ class ShizukuHelperTest {
                 op == "insert" && uri == "content://mms/drafts" -> {
                     val id = nextMmsId++
                     mmsRows[id] = binds.toMutableMap().apply { put("_id", id.toString()) }
-                    ShizukuHelper.ShizukuCommandResult(success = true)
+                    ShizukuHelper.ShizukuCommandResult(
+                        success = true,
+                        stdout = "Row: 0 uri=content://mms/$id\n",
+                    )
                 }
 
                 op == "insert" && uri.matches(Regex("content://mms/\\d+/addr")) -> {
@@ -369,7 +536,10 @@ class ShizukuHelperTest {
                     val partId = nextPartId++
                     val partMap = binds.toMutableMap().apply { put("_id", partId.toString()) }
                     partsByMms.getOrPut(mmsId) { mutableListOf() }.add(partMap)
-                    ShizukuHelper.ShizukuCommandResult(success = true)
+                    ShizukuHelper.ShizukuCommandResult(
+                        success = true,
+                        stdout = "Row: 0 uri=content://mms/part/$partId\n",
+                    )
                 }
 
                 op == "write" && uri.startsWith("content://mms/part/") -> {
@@ -415,8 +585,10 @@ class ShizukuHelperTest {
                 ?.get("_id")
                 ?.toLongOrNull()
         }
+    }
 
-        private fun parseBinds(cmd: Array<String>): Map<String, String> {
+    companion object {
+        private fun parseCommandBinds(cmd: Array<String>): Map<String, String> {
             val map = linkedMapOf<String, String>()
             var i = 0
             while (i < cmd.size) {

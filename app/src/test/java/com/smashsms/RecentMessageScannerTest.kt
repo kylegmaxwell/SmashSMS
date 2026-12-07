@@ -1,5 +1,6 @@
 package com.smashsms
 
+import com.smashsms.data.AllowedKeyword
 import com.smashsms.data.AllowedSender
 import com.smashsms.data.CustomKeyword
 import com.smashsms.data.QuarantinedMessage
@@ -251,5 +252,42 @@ class RecentMessageScannerTest {
         )
 
         assertEquals(3, blockedDecisions.size)
+    }
+
+    @Test
+    fun allowKeywordsBypassBlockKeywordsBuiltInRulesAndUnknownImageRule() {
+        val now = 1_700_000_000_000L
+        val candidates = listOf(
+            RecentMessageScanner.SmsCandidate(
+                id = 401L,
+                sender = "+15556660001",
+                body = "Corner Dentist: Take our survey! Reply STOP to end.",
+                timestamp = now - 10_000L,
+                isMms = true,
+                hasImage = true,
+                allowUnknownImageBlock = true,
+            ),
+            RecentMessageScanner.SmsCandidate(
+                id = 402L,
+                sender = "+15556660002",
+                body = "Take our quick survey! Reply STOP to end.",
+                timestamp = now - 20_000L,
+            ),
+        )
+
+        val decisions = RecentMessageScanner.planScanDecisions(
+            candidates = candidates,
+            allowedSenders = emptyList(),
+            customKeywords = listOf(CustomKeyword(id = 1L, keyword = "survey")),
+            existingQuarantined = emptyList(),
+            isContact = { false },
+            blockUnknownImages = true,
+            allowedKeywords = listOf(AllowedKeyword(id = 1L, keyword = "dentist")),
+        )
+
+        assertEquals(1, decisions.size)
+        val blocked = decisions.single() as RecentMessageScanner.ScanDecision.QuarantineNew
+        assertEquals(402L, blocked.candidate.id)
+        assertEquals("Keyword: survey", blocked.matchedRule)
     }
 }

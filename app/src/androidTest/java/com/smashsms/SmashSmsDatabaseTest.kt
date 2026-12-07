@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.smashsms.data.AllowedKeyword
+import com.smashsms.data.AllowedKeywordDao
 import com.smashsms.data.AllowedSender
 import com.smashsms.data.AllowedSenderDao
 import com.smashsms.data.CustomKeyword
@@ -28,6 +30,7 @@ class SmashSmsDatabaseTest {
     private lateinit var db: SmashSmsDatabase
     private lateinit var dao: QuarantinedMessageDao
     private lateinit var keywordDao: CustomKeywordDao
+    private lateinit var allowedKeywordDao: AllowedKeywordDao
     private lateinit var allowedDao: AllowedSenderDao
     private lateinit var ruleStatDao: RuleStatDao
 
@@ -39,6 +42,7 @@ class SmashSmsDatabaseTest {
             .build()
         dao = db.quarantinedMessageDao()
         keywordDao = db.customKeywordDao()
+        allowedKeywordDao = db.allowedKeywordDao()
         allowedDao = db.allowedSenderDao()
         ruleStatDao = db.ruleStatDao()
     }
@@ -127,6 +131,15 @@ class SmashSmsDatabaseTest {
         keywordDao.deleteById(kwId)
         assertTrue(keywordDao.observeAll().first().isEmpty())
 
+        val allowKwId = allowedKeywordDao.insert(AllowedKeyword(keyword = "dentist"))
+        assertEquals(1, allowedKeywordDao.getEnabled().size)
+
+        allowedKeywordDao.setEnabled(allowKwId, false)
+        assertTrue(allowedKeywordDao.getEnabled().isEmpty())
+
+        allowedKeywordDao.deleteById(allowKwId)
+        assertTrue(allowedKeywordDao.observeAll().first().isEmpty())
+
         val allowId = allowedDao.insert(AllowedSender(sender = "+15550192834"))
         val saved = allowedDao.getAll()
         assertEquals(1, saved.size)
@@ -153,5 +166,21 @@ class SmashSmsDatabaseTest {
 
         ruleStatDao.clearAll()
         assertTrue(ruleStatDao.getAll().isEmpty())
+    }
+
+    @Test
+    fun seedDefaultAllowKeywordsInsertsOnlyDentistWhenEmpty() = runBlocking {
+        val sqliteDb = db.openHelper.writableDatabase
+        SmashSmsDatabase.seedDefaultAllowKeywordsIfEmpty(sqliteDb)
+
+        val seeded = allowedKeywordDao.getEnabled()
+        assertEquals(1, seeded.size)
+        assertEquals("dentist", seeded.single().keyword)
+        assertFalse(seeded.single().isRegex)
+        assertTrue(seeded.single().enabled)
+
+        // Calling again does not duplicate, and adding a custom entry prevents re-seeding.
+        SmashSmsDatabase.seedDefaultAllowKeywordsIfEmpty(sqliteDb)
+        assertEquals(1, allowedKeywordDao.observeAll().first().size)
     }
 }

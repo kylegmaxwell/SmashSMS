@@ -114,9 +114,15 @@ class SpamNotificationListenerService : NotificationListenerService() {
             val isAllowed = allowedSenders.any {
                 it.matches(senderNumber) || it.matches(senderDisplay)
             }
-            if (!isAllowed) {
+            val allowedKeywords = db.allowedKeywordDao().getEnabled()
+            val isAllowedByKeyword = SpamDetector.isAllowedByKeyword(
+                body = body,
+                sender = senderDisplay,
+                allowedKeywords = allowedKeywords,
+            )
+            if (!isAllowed && !isAllowedByKeyword) {
                 val customKeywords = db.customKeywordDao().getEnabled()
-                val match = SpamDetector.detect(body, customKeywords)
+                val match = SpamDetector.detect(body, customKeywords, allowedKeywords)
                 val blockImages = FilterPreferences.isBlockUnknownImagesEnabled(applicationContext)
                 val matchedRule = when {
                     match.isSpam -> match.matchedRule ?: "Unknown"
@@ -273,7 +279,7 @@ class SpamNotificationListenerService : NotificationListenerService() {
             val normalizedSender = AllowedSender.normalize(sender)
             val alreadyLogged = dao.getRecent(timestamp - DEDUP_WINDOW_MS).any {
                 AllowedSender.normalize(it.sender) == normalizedSender &&
-                    it.body == body &&
+                    it.body.trim() == body.trim() &&
                     abs(it.timestamp - timestamp) <= DEDUP_WINDOW_MS
             }
             if (!alreadyLogged) {
@@ -328,7 +334,7 @@ class SpamNotificationListenerService : NotificationListenerService() {
                     val dao = SmashSmsDatabase.getInstance(applicationContext).quarantinedMessageDao()
                     val existing = dao.getRecent(timestamp - DEDUP_WINDOW_MS).firstOrNull {
                         AllowedSender.normalize(it.sender) == normalizedSender &&
-                            it.body == body &&
+                            it.body.trim() == body.trim() &&
                             !it.deletedFromTelephony
                     }
                     if (existing != null) {

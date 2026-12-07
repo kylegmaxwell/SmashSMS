@@ -11,21 +11,40 @@ import androidx.sqlite.db.SupportSQLiteDatabase
     entities = [
         QuarantinedMessage::class,
         CustomKeyword::class,
+        AllowedKeyword::class,
         AllowedSender::class,
         RuleStat::class,
     ],
-    version = 4,
+    version = 7,
     exportSchema = false,
 )
 abstract class SmashSmsDatabase : RoomDatabase() {
     abstract fun quarantinedMessageDao(): QuarantinedMessageDao
     abstract fun customKeywordDao(): CustomKeywordDao
+    abstract fun allowedKeywordDao(): AllowedKeywordDao
     abstract fun allowedSenderDao(): AllowedSenderDao
     abstract fun ruleStatDao(): RuleStatDao
 
     companion object {
         @Volatile
         private var instance: SmashSmsDatabase? = null
+
+        internal val DEFAULT_ALLOW_KEYWORDS = listOf("dentist")
+
+        internal fun seedDefaultAllowKeywordsIfEmpty(db: SupportSQLiteDatabase) {
+            val hasAny = db.query("SELECT 1 FROM `allowed_keywords` LIMIT 1").use { it.moveToFirst() }
+            if (hasAny) return
+            val now = System.currentTimeMillis()
+            DEFAULT_ALLOW_KEYWORDS.forEach { keyword ->
+                db.execSQL(
+                    """
+                    INSERT INTO `allowed_keywords` (`keyword`, `isRegex`, `enabled`, `createdAt`)
+                    VALUES (?, 0, 1, ?)
+                    """.trimIndent(),
+                    arrayOf<Any>(keyword, now),
+                )
+            }
+        }
 
         val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
@@ -77,6 +96,36 @@ abstract class SmashSmsDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `allowed_keywords` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `keyword` TEXT NOT NULL,
+                        `isRegex` INTEGER NOT NULL,
+                        `enabled` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+                seedDefaultAllowKeywordsIfEmpty(db)
+            }
+        }
+
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                seedDefaultAllowKeywordsIfEmpty(db)
+            }
+        }
+
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `quarantined_messages` ADD COLUMN `allowed` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `quarantined_messages` ADD COLUMN `restored` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): SmashSmsDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -84,7 +133,22 @@ abstract class SmashSmsDatabase : RoomDatabase() {
                     SmashSmsDatabase::class.java,
                     "smash_sms.db",
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7,
+                    )
+                    .addCallback(
+                        object : Callback() {
+                            override fun onCreate(db: SupportSQLiteDatabase) {
+                                super.onCreate(db)
+                                seedDefaultAllowKeywordsIfEmpty(db)
+                            }
+                        },
+                    )
                     .build()
                     .also { instance = it }
             }

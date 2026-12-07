@@ -66,6 +66,7 @@ object RuleManifest {
         allowedSenders: List<AllowedSender> = emptyList(),
         quarantinedMessages: List<QuarantinedMessage> = emptyList(),
         exportedAtIso: String = Instant.now().toString(),
+        allowedKeywords: List<AllowedKeyword> = emptyList(),
     ): String {
         val statsByRule = stats.associateBy { it.ruleName }
         val builtInSet = builtInRuleNames.toSet()
@@ -110,6 +111,7 @@ object RuleManifest {
         sb.appendLine("    \"totalBlocks\": $totalBlocks,")
         sb.appendLine("    \"totalOverrides\": $totalOverrides,")
         sb.appendLine("    \"allowedSendersCount\": $allowedSendersCount,")
+        sb.appendLine("    \"allowedKeywordsCount\": ${allowedKeywords.size},")
         sb.appendLine("    \"allowedSendersBreakdown\": {")
         sb.appendLine("      \"phoneNumbers\": $allowedPhoneNumbers,")
         sb.appendLine("      \"rbmAgents\": $allowedRbmAgents,")
@@ -144,6 +146,17 @@ object RuleManifest {
                     "\"blockedCount\": ${stat?.blockedCount ?: 0}, " +
                     "\"overrideCount\": ${stat?.overrideCount ?: 0}, " +
                     "\"lastTriggeredAt\": ${formatTimestampJson(stat?.lastUpdatedAt)} }$comma",
+            )
+        }
+        sb.appendLine("  ],")
+
+        sb.appendLine("  \"customAllowPatterns\": [")
+        allowedKeywords.forEachIndexed { index, kw ->
+            val comma = if (index < allowedKeywords.lastIndex) "," else ""
+            sb.appendLine(
+                "    { \"keyword\": ${jsonString(kw.keyword)}, " +
+                    "\"isRegex\": ${kw.isRegex}, " +
+                    "\"enabled\": ${kw.enabled} }$comma",
             )
         }
         sb.appendLine("  ],")

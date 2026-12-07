@@ -1,5 +1,6 @@
 package com.smashsms
 
+import com.smashsms.data.AllowedKeyword
 import com.smashsms.data.AllowedSender
 import com.smashsms.data.CustomKeyword
 import com.smashsms.data.QuarantinedMessage
@@ -61,6 +62,9 @@ class RuleManifestTest {
                 AllowedSender(id = 2L, sender = secretRbm),
                 AllowedSender(id = 3L, sender = secretBusiness),
             ),
+            allowedKeywords = listOf(
+                AllowedKeyword(id = 1L, keyword = "dentist", isRegex = false, enabled = true),
+            ),
             quarantinedMessages = listOf(
                 QuarantinedMessage(
                     id = 10L,
@@ -91,6 +95,7 @@ class RuleManifestTest {
         assertTrue(json.contains("\"totalBlocks\": 23"))
         assertTrue(json.contains("\"totalOverrides\": 4"))
         assertTrue(json.contains("\"allowedSendersCount\": 3"))
+        assertTrue(json.contains("\"allowedKeywordsCount\": 1"))
         assertTrue(json.contains("\"phoneNumbers\": 1"))
         assertTrue(json.contains("\"rbmAgents\": 1"))
         assertTrue(json.contains("\"namedSenders\": 1"))
@@ -119,6 +124,11 @@ class RuleManifestTest {
             json.contains(
                 "{ \"keyword\": \"\\\\bsolar\\\\b\", \"isRegex\": true, \"enabled\": false, " +
                     "\"blockedCount\": 0, \"overrideCount\": 0, \"lastTriggeredAt\": null }",
+            ),
+        )
+        assertTrue(
+            json.contains(
+                "{ \"keyword\": \"dentist\", \"isRegex\": false, \"enabled\": true }",
             ),
         )
         assertTrue(

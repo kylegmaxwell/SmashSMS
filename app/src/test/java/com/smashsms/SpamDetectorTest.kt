@@ -1,5 +1,6 @@
 package com.smashsms
 
+import com.smashsms.data.AllowedKeyword
 import com.smashsms.data.AllowedSender
 import com.smashsms.data.CustomKeyword
 import com.smashsms.filter.SpamDetector
@@ -168,11 +169,72 @@ class SpamDetectorTest {
     }
 
     @Test
+    fun detectAllowsMatchingAllowKeywordsBeforeCustomAndBuiltInBlockRules() {
+        val blockKeywords = listOf(
+            CustomKeyword(id = 1, keyword = "poll", isRegex = false, enabled = true),
+            CustomKeyword(id = 2, keyword = "survey", isRegex = false, enabled = true),
+        )
+        val allowKeywords = listOf(
+            AllowedKeyword(id = 1, keyword = "dentist", isRegex = false, enabled = true),
+            AllowedKeyword(id = 2, keyword = "disabled-allow", isRegex = false, enabled = false),
+            AllowedKeyword(id = 3, keyword = """\bappointment\s+reminder\b""", isRegex = true, enabled = true),
+            AllowedKeyword(id = 4, keyword = "[invalid(", isRegex = true, enabled = true),
+        )
+
+        val dentistMsg = "Corner Dentist: Please complete our quick survey. Reply STOP to end."
+        val allowedMatch = SpamDetector.detect(dentistMsg, blockKeywords, allowKeywords)
+        assertFalse(allowedMatch.isSpam)
+
+        val regexAllowed = SpamDetector.detect(
+            "Appointment reminder: take our poll. Reply STOP to opt out.",
+            blockKeywords,
+            allowKeywords,
+        )
+        assertFalse(regexAllowed.isSpam)
+
+        val disabledNotAllowed = SpamDetector.detect(
+            "disabled-allow: take our survey! Reply STOP to end.",
+            blockKeywords,
+            allowKeywords,
+        )
+        assertTrue(disabledNotAllowed.isSpam)
+        assertEquals("Keyword: survey", disabledNotAllowed.matchedRule)
+    }
+
+    @Test
+    fun isAllowedByKeywordMatchesNonNumericSenderDisplayButNotPhoneDigits() {
+        val allowKeywords = listOf(
+            AllowedKeyword(id = 1, keyword = "dental", isRegex = false, enabled = true),
+            AllowedKeyword(id = 2, keyword = "555", isRegex = false, enabled = true),
+        )
+
+        assertTrue(
+            SpamDetector.isAllowedByKeyword(
+                body = "Your visit is confirmed. Reply STOP to end.",
+                sender = "Corner Dental",
+                allowedKeywords = allowKeywords,
+            ),
+        )
+        assertFalse(
+            SpamDetector.isAllowedByKeyword(
+                body = "Reply STOP to end.",
+                sender = "+15550101234",
+                allowedKeywords = allowKeywords,
+            ),
+        )
+    }
+
+    @Test
     fun allowedSenderNormalizesPhoneNumbersAcrossFormats() {
         val allowed = AllowedSender(sender = "+15550192834")
         assertTrue(allowed.matches("(555) 019-2834"))
         assertTrue(allowed.matches("555-019-2834"))
         assertTrue(allowed.matches("+1 555 019 2834"))
         assertFalse(allowed.matches("+15550199999"))
+    }
+
+    @Test
+    fun defaultAllowKeywordsContainsOnlyDentist() {
+        assertEquals(listOf("dentist"), com.smashsms.data.SmashSmsDatabase.DEFAULT_ALLOW_KEYWORDS)
     }
 }

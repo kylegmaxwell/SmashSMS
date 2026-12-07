@@ -1,5 +1,6 @@
 package com.smashsms.filter
 
+import com.smashsms.data.AllowedKeyword
 import com.smashsms.data.CustomKeyword
 import java.util.regex.PatternSyntaxException
 
@@ -61,11 +62,53 @@ object SpamDetector {
         }
     }
 
+    fun matchesAllowedKeyword(
+        text: String?,
+        allowedKeywords: List<AllowedKeyword>,
+    ): Boolean {
+        if (text.isNullOrBlank() || allowedKeywords.isEmpty()) return false
+        for (allow in allowedKeywords) {
+            if (!allow.enabled) continue
+            val term = allow.keyword.trim()
+            if (term.isEmpty()) continue
+            val matched = if (allow.isRegex) {
+                try {
+                    Regex(term, RegexOption.IGNORE_CASE).containsMatchIn(text)
+                } catch (_: PatternSyntaxException) {
+                    false
+                }
+            } else {
+                text.contains(term, ignoreCase = true)
+            }
+            if (matched) return true
+        }
+        return false
+    }
+
+    fun isAllowedByKeyword(
+        body: String?,
+        sender: String?,
+        allowedKeywords: List<AllowedKeyword>,
+    ): Boolean {
+        if (allowedKeywords.isEmpty()) return false
+        if (matchesAllowedKeyword(body, allowedKeywords)) return true
+        val trimmedSender = sender?.trim().orEmpty()
+        if (trimmedSender.isNotEmpty() && !ContactChecker.looksLikePhoneNumber(trimmedSender)) {
+            return matchesAllowedKeyword(trimmedSender, allowedKeywords)
+        }
+        return false
+    }
+
     fun detect(
         text: String?,
         customKeywords: List<CustomKeyword> = emptyList(),
+        allowedKeywords: List<AllowedKeyword> = emptyList(),
     ): SpamMatch {
         if (text.isNullOrBlank()) return SpamMatch(isSpam = false)
+
+        if (matchesAllowedKeyword(text, allowedKeywords)) {
+            return SpamMatch(isSpam = false)
+        }
 
         for (custom in customKeywords) {
             if (!custom.enabled) continue

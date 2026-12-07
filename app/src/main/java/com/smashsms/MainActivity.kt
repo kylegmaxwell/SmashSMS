@@ -97,6 +97,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.smashsms.data.AllowedKeyword
 import com.smashsms.data.AllowedSender
 import com.smashsms.data.CustomKeyword
 import com.smashsms.data.FilterPreferences
@@ -106,7 +107,6 @@ import com.smashsms.data.RuleManifest
 import com.smashsms.data.RuleStat
 import com.smashsms.data.RuleStatsTracker
 import com.smashsms.data.SmashSmsDatabase
-import com.smashsms.filter.ContactChecker
 import com.smashsms.filter.RecentMessageScanner
 import com.smashsms.filter.SpamDetector
 import com.smashsms.shizuku.MessageRestoreCoordinator
@@ -156,6 +156,7 @@ internal enum class SmashTab(
 ) {
     REVIEW("Review", "💥"),
     RULES("Rules", "🛡️"),
+    KEYWORDS("Keywords", "🔑"),
     SETUP("Setup", "⚙️"),
 }
 
@@ -209,7 +210,7 @@ private fun isSmsPresentInTelephony(
                 checked++
                 val addr = if (addrIdx >= 0) cursor.getString(addrIdx).orEmpty() else ""
                 val msgBody = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty() else ""
-                if (AllowedSender.normalize(addr) == targetKey && msgBody == body) {
+                if (AllowedSender.normalize(addr) == targetKey && msgBody.trim() == body.trim()) {
                     return@use true
                 }
             }
@@ -230,6 +231,7 @@ fun SmashSmsScreen() {
     val db = remember(context) { SmashSmsDatabase.getInstance(context) }
     val messageDao = remember(db) { db.quarantinedMessageDao() }
     val keywordDao = remember(db) { db.customKeywordDao() }
+    val allowedKeywordDao = remember(db) { db.allowedKeywordDao() }
     val allowedDao = remember(db) { db.allowedSenderDao() }
     val ruleStatDao = remember(db) { db.ruleStatDao() }
 
@@ -241,6 +243,7 @@ fun SmashSmsScreen() {
 
     val quarantinedMessages by messageDao.observeAll().collectAsState(initial = emptyList())
     val customKeywords by keywordDao.observeAll().collectAsState(initial = emptyList())
+    val allowedKeywords by allowedKeywordDao.observeAll().collectAsState(initial = emptyList())
     val allowedSenders by allowedDao.observeAll().collectAsState(initial = emptyList())
     val ruleStats by ruleStatDao.observeAll().collectAsState(initial = emptyList())
 
@@ -295,6 +298,7 @@ fun SmashSmsScreen() {
                         allowVerifiedBusinesses = FilterPreferences.isAllowVerifiedBusinessesEnabled(context),
                         allowedSenders = allowedSnapshot,
                         quarantinedMessages = quarantinedSnapshot,
+                        allowedKeywords = allowedKeywords,
                     )
                     context.contentResolver.openOutputStream(uri)?.use { out ->
                         out.write(json.toByteArray(Charsets.UTF_8))
@@ -348,6 +352,7 @@ fun SmashSmsScreen() {
         onSelectTab = { selectedTab = it },
         messages = visibleQuarantinedMessages,
         customKeywords = customKeywords,
+        allowedKeywords = allowedKeywords,
         allowedSenders = allowedSenders,
         ruleStats = ruleStats,
         blockUnknownImages = blockUnknownImages,
@@ -426,30 +431,25 @@ fun SmashSmsScreen() {
                                 sender = message.sender,
                                 body = message.body,
                                 timestamp = message.timestamp,
+                                context = context,
                             )
                         },
-                        deleteQuarantinedMessage = {
-                            messageDao.deleteById(message.id)
-                        },
-                        deleteBackedUpMedia = { mediaPath, mmsBackupPath ->
-                            MmsMediaBackup.deleteMessageMedia(
-                                context = context,
-                                mediaPath = mediaPath,
-                                mmsBackupPath = mmsBackupPath,
+                        markAllowedAndRestored = { allowed, restored ->
+                            messageDao.updateAllowAndRestoreState(
+                                id = message.id,
+                                allowed = allowed,
+                                restored = restored,
                             )
                         },
                     )
                 }
-                val isPhoneNumber = ContactChecker.looksLikePhoneNumber(message.sender)
                 val note = when {
                     outcome.restored ->
-                        "Allowed ${message.sender} & restored to Messages — add to Contacts there"
+                        "Allowed ${message.sender} & restored to Messages — verify there, then tap Clear"
                     outcome.needsRestore ->
                         "Allowed ${message.sender}, but restore to Messages failed — kept in Review"
-                    isPhoneNumber ->
-                        "Allowed ${message.sender} — add to Contacts in Google Messages"
                     else ->
-                        "Allowed ${message.sender} — saved to Allowed Senders"
+                        "Allowed ${message.sender} — kept in Review until you tap Clear"
                 }
                 snackbarHostState.showSnackbar(note)
             }
@@ -461,6 +461,34 @@ fun SmashSmsScreen() {
                     showUndoSnackbar = {
                         val result = snackbarHostState.showSnackbar(
                             message = "Deleted message from ${message.sender}",
+                            actionLabel = "Undo",
+                            withDismissAction = true,
+                            duration = SnackbarDuration.Short,
+                        )
+                        result == SnackbarResult.ActionPerformed
+                    },
+                    onUndo = {
+                        pendingDeleteIds = pendingDeleteIds - message.id
+                    },
+                    onCommitDelete = {
+                        messageDao.deleteById(message.id)
+                        MmsMediaBackup.deleteMessageMedia(
+                            context = context,
+                            mediaPath = message.mediaPath,
+                            mmsBackupPath = message.mmsBackupPath,
+                        )
+                        pendingDeleteIds = pendingDeleteIds - message.id
+                    },
+                )
+            }
+        },
+        onClearMessage = { message ->
+            pendingDeleteIds = pendingDeleteIds + message.id
+            coroutineScope.launch {
+                MessageRestoreCoordinator.performDeferredDelete(
+                    showUndoSnackbar = {
+                        val result = snackbarHostState.showSnackbar(
+                            message = "Cleared message from ${message.sender}",
                             actionLabel = "Undo",
                             withDismissAction = true,
                             duration = SnackbarDuration.Short,
@@ -509,6 +537,27 @@ fun SmashSmsScreen() {
         onDeleteCustomKeyword = { id ->
             coroutineScope.launch(Dispatchers.IO) {
                 keywordDao.deleteById(id)
+            }
+        },
+        onAddAllowedKeyword = { keyword, isRegex ->
+            val trimmed = keyword.trim()
+            if (trimmed.isNotEmpty()) {
+                coroutineScope.launch {
+                    withContext(Dispatchers.IO) {
+                        allowedKeywordDao.insert(AllowedKeyword(keyword = trimmed, isRegex = isRegex))
+                    }
+                    snackbarHostState.showSnackbar("Added allow keyword: $trimmed")
+                }
+            }
+        },
+        onToggleAllowedKeyword = { id, enabled ->
+            coroutineScope.launch(Dispatchers.IO) {
+                allowedKeywordDao.setEnabled(id, enabled)
+            }
+        },
+        onDeleteAllowedKeyword = { id ->
+            coroutineScope.launch(Dispatchers.IO) {
+                allowedKeywordDao.deleteById(id)
             }
         },
         onRemoveAllowedSender = { id ->
@@ -574,6 +623,7 @@ internal fun SmashSmsContent(
     onSelectTab: (SmashTab) -> Unit,
     messages: List<QuarantinedMessage>,
     customKeywords: List<CustomKeyword>,
+    allowedKeywords: List<AllowedKeyword> = emptyList(),
     allowedSenders: List<AllowedSender>,
     ruleStats: List<RuleStat> = emptyList(),
     blockUnknownImages: Boolean = true,
@@ -589,10 +639,14 @@ internal fun SmashSmsContent(
     onOpenGoogleMessagesNotifications: () -> Unit,
     onAllowMessage: (QuarantinedMessage) -> Unit,
     onDeleteMessage: (QuarantinedMessage) -> Unit,
+    onClearMessage: (QuarantinedMessage) -> Unit = onDeleteMessage,
     onClearAll: () -> Unit,
     onAddCustomKeyword: (String, Boolean) -> Unit,
     onToggleCustomKeyword: (Long, Boolean) -> Unit,
     onDeleteCustomKeyword: (Long) -> Unit,
+    onAddAllowedKeyword: (String, Boolean) -> Unit = { _, _ -> },
+    onToggleAllowedKeyword: (Long, Boolean) -> Unit = { _, _ -> },
+    onDeleteAllowedKeyword: (Long) -> Unit = {},
     onRemoveAllowedSender: (Long) -> Unit,
     onExportManifest: () -> Unit = {},
     onResetRuleStats: () -> Unit = {},
@@ -666,6 +720,7 @@ internal fun SmashSmsContent(
                     val showBadge = when (tab) {
                         SmashTab.REVIEW -> messages.isNotEmpty()
                         SmashTab.RULES -> false
+                        SmashTab.KEYWORDS -> false
                         SmashTab.SETUP -> setupNeedsAttention
                     }
                     NavigationBarItem(
@@ -709,23 +764,32 @@ internal fun SmashSmsContent(
                     totalOverrideCount = totalOverrideCount,
                     onAllowMessage = onAllowMessage,
                     onDeleteMessage = onDeleteMessage,
+                    onClearMessage = onClearMessage,
                     onClearAll = onClearAll,
                 )
                 SmashTab.RULES -> RulesTabContent(
                     innerPadding = innerPadding,
-                    customKeywords = customKeywords,
+                    customKeywordCount = customKeywords.size,
                     allowedSenders = allowedSenders,
                     ruleStats = ruleStats,
                     blockUnknownImages = blockUnknownImages,
                     allowVerifiedBusinesses = allowVerifiedBusinesses,
                     onToggleBlockUnknownImages = onToggleBlockUnknownImages,
                     onToggleAllowVerifiedBusinesses = onToggleAllowVerifiedBusinesses,
-                    onAddCustomKeyword = onAddCustomKeyword,
-                    onToggleCustomKeyword = onToggleCustomKeyword,
-                    onDeleteCustomKeyword = onDeleteCustomKeyword,
                     onRemoveAllowedSender = onRemoveAllowedSender,
                     onExportManifest = onExportManifest,
                     onResetRuleStats = onResetRuleStats,
+                )
+                SmashTab.KEYWORDS -> KeywordsTabContent(
+                    innerPadding = innerPadding,
+                    customKeywords = customKeywords,
+                    allowedKeywords = allowedKeywords,
+                    onAddCustomKeyword = onAddCustomKeyword,
+                    onToggleCustomKeyword = onToggleCustomKeyword,
+                    onDeleteCustomKeyword = onDeleteCustomKeyword,
+                    onAddAllowedKeyword = onAddAllowedKeyword,
+                    onToggleAllowedKeyword = onToggleAllowedKeyword,
+                    onDeleteAllowedKeyword = onDeleteAllowedKeyword,
                 )
                 SmashTab.SETUP -> SetupTabContent(
                     innerPadding = innerPadding,
@@ -751,6 +815,7 @@ private fun ReviewTabContent(
     totalOverrideCount: Int,
     onAllowMessage: (QuarantinedMessage) -> Unit,
     onDeleteMessage: (QuarantinedMessage) -> Unit,
+    onClearMessage: (QuarantinedMessage) -> Unit,
     onClearAll: () -> Unit,
 ) {
     var showClearAllDialog by remember { mutableStateOf(false) }
@@ -862,6 +927,7 @@ private fun ReviewTabContent(
                     canRestoreToInbox = item.deletedFromTelephony && status.shizukuGranted,
                     onAllow = { onAllowMessage(item) },
                     onDelete = { onDeleteMessage(item) },
+                    onClear = { onClearMessage(item) },
                 )
             }
         }
@@ -872,30 +938,21 @@ private fun ReviewTabContent(
 @Composable
 private fun RulesTabContent(
     innerPadding: PaddingValues,
-    customKeywords: List<CustomKeyword>,
+    customKeywordCount: Int,
     allowedSenders: List<AllowedSender>,
     ruleStats: List<RuleStat>,
     blockUnknownImages: Boolean,
     allowVerifiedBusinesses: Boolean,
     onToggleBlockUnknownImages: (Boolean) -> Unit,
     onToggleAllowVerifiedBusinesses: (Boolean) -> Unit,
-    onAddCustomKeyword: (String, Boolean) -> Unit,
-    onToggleCustomKeyword: (Long, Boolean) -> Unit,
-    onDeleteCustomKeyword: (Long) -> Unit,
     onRemoveAllowedSender: (Long) -> Unit,
     onExportManifest: () -> Unit,
     onResetRuleStats: () -> Unit,
 ) {
-    var newKeyword by rememberSaveable { mutableStateOf("") }
-    var isRegex by rememberSaveable { mutableStateOf(false) }
     val statsByRule = remember(ruleStats) { ruleStats.associateBy { it.ruleName } }
     val totalBlocks = remember(ruleStats) { ruleStats.sumOf { it.blockedCount } }
     val totalOverrides = remember(ruleStats) { ruleStats.sumOf { it.overrideCount } }
     val imageStat = statsByRule[SpamDetector.RULE_UNKNOWN_IMAGE]
-
-    val trimmedKeyword = newKeyword.trim()
-    val invalidRegex = isRegex && trimmedKeyword.isNotEmpty() && !SpamDetector.isValidRegex(trimmedKeyword)
-    val canAddKeyword = trimmedKeyword.isNotEmpty() && !invalidRegex
 
     LazyColumn(
         modifier = Modifier
@@ -997,8 +1054,312 @@ private fun RulesTabContent(
         }
 
         item {
+            Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Custom Block Keywords",
+                text = "Allowed Senders (${allowedSenders.size})",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = "Senders allowed from Review (phone numbers or business names) bypass filtering.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        if (allowedSenders.isEmpty()) {
+            item {
+                Text(
+                    text = "No allowed senders.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else {
+            items(items = allowedSenders, key = { "allow_${it.id}" }) { allowed ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = allowed.sender,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { onRemoveAllowedSender(allowed.id) }) {
+                            Text(
+                                text = "Remove",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Rule Manifest & Stats",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "$totalBlocks blocks • $totalOverrides overrides • $customKeywordCount custom patterns",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "Export rule block/override counts and custom patterns as JSON without message text or phone numbers. Counts reset automatically on new app versions.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Button(
+                            onClick = onExportManifest,
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text("Export Manifest")
+                        }
+                        TextButton(
+                            onClick = onResetRuleStats,
+                            enabled = totalBlocks > 0 || totalOverrides > 0,
+                        ) {
+                            Text("Reset Stats")
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Built-in Spam Rules",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SpamDetector.builtInRuleNames().forEach { ruleName ->
+                    val stat = statsByRule[ruleName]
+                    val chipLabel = if (stat != null && (stat.blockedCount > 0 || stat.overrideCount > 0)) {
+                        "$ruleName • ${stat.blockedCount}💥 ${stat.overrideCount}📥"
+                    } else {
+                        ruleName
+                    }
+                    StatusChip(
+                        label = chipLabel,
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun KeywordsTabContent(
+    innerPadding: PaddingValues,
+    customKeywords: List<CustomKeyword>,
+    allowedKeywords: List<AllowedKeyword>,
+    onAddCustomKeyword: (String, Boolean) -> Unit,
+    onToggleCustomKeyword: (Long, Boolean) -> Unit,
+    onDeleteCustomKeyword: (Long) -> Unit,
+    onAddAllowedKeyword: (String, Boolean) -> Unit,
+    onToggleAllowedKeyword: (Long, Boolean) -> Unit,
+    onDeleteAllowedKeyword: (Long) -> Unit,
+) {
+    var newKeyword by rememberSaveable { mutableStateOf("") }
+    var isRegex by rememberSaveable { mutableStateOf(false) }
+    var newAllowKeyword by rememberSaveable { mutableStateOf("") }
+    var isAllowRegex by rememberSaveable { mutableStateOf(false) }
+
+    val trimmedKeyword = newKeyword.trim()
+    val invalidRegex = isRegex && trimmedKeyword.isNotEmpty() && !SpamDetector.isValidRegex(trimmedKeyword)
+    val canAddKeyword = trimmedKeyword.isNotEmpty() && !invalidRegex
+
+    val trimmedAllowKeyword = newAllowKeyword.trim()
+    val invalidAllowRegex = isAllowRegex &&
+        trimmedAllowKeyword.isNotEmpty() &&
+        !SpamDetector.isValidRegex(trimmedAllowKeyword)
+    val canAddAllowKeyword = trimmedAllowKeyword.isNotEmpty() && !invalidAllowRegex
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(innerPadding),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            Text(
+                text = "Custom Allow Keywords (${allowedKeywords.size})",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = "Checked before all block rules, custom block keywords, and unknown image filtering.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                ),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedTextField(
+                        value = newAllowKeyword,
+                        onValueChange = { newAllowKeyword = it },
+                        label = { Text("Allow keyword or phrase") },
+                        placeholder = { Text("e.g. dentist, appointment") },
+                        singleLine = true,
+                        isError = invalidAllowRegex,
+                        supportingText = if (invalidAllowRegex) {
+                            { Text("Invalid regular expression") }
+                        } else {
+                            null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = isAllowRegex,
+                                onCheckedChange = { isAllowRegex = it },
+                            )
+                            Text(
+                                text = "Regex",
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                onAddAllowedKeyword(trimmedAllowKeyword, isAllowRegex)
+                                newAllowKeyword = ""
+                                isAllowRegex = false
+                            },
+                            enabled = canAddAllowKeyword,
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text("Add Allow Keyword")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (allowedKeywords.isEmpty()) {
+            item {
+                Text(
+                    text = "No custom allow keywords yet. Add a word or phrase above to allow matching messages before blocking.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else {
+            items(items = allowedKeywords, key = { "allow_kw_${it.id}" }) { allowKeyword ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = allowKeyword.keyword,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = if (allowKeyword.isRegex) "Allow Regex • Case-insensitive" else "Allow Phrase • Case-insensitive",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Switch(
+                                checked = allowKeyword.enabled,
+                                onCheckedChange = { onToggleAllowedKeyword(allowKeyword.id, it) },
+                            )
+                            TextButton(onClick = { onDeleteAllowedKeyword(allowKeyword.id) }) {
+                                Text(
+                                    text = "Remove",
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Custom Block Keywords (${customKeywords.size})",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
             )
@@ -1119,141 +1480,6 @@ private fun RulesTabContent(
                             }
                         }
                     }
-                }
-            }
-        }
-
-        item {
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "Allowed Senders (${allowedSenders.size})",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-            )
-            Text(
-                text = "Senders allowed from Review (phone numbers or business names) bypass filtering.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-
-        if (allowedSenders.isEmpty()) {
-            item {
-                Text(
-                    text = "No allowed senders.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        } else {
-            items(items = allowedSenders, key = { "allow_${it.id}" }) { allowed ->
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = allowed.sender,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        TextButton(onClick = { onRemoveAllowedSender(allowed.id) }) {
-                            Text(
-                                text = "Remove",
-                                maxLines = 1,
-                                softWrap = false,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "Rule Manifest & Stats",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                ),
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = "$totalBlocks blocks • $totalOverrides overrides • ${customKeywords.size} custom patterns",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "Export rule block/override counts and custom patterns as JSON without message text or phone numbers. Counts reset automatically on new app versions.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Button(
-                            onClick = onExportManifest,
-                            shape = RoundedCornerShape(12.dp),
-                        ) {
-                            Text("Export Manifest")
-                        }
-                        TextButton(
-                            onClick = onResetRuleStats,
-                            enabled = totalBlocks > 0 || totalOverrides > 0,
-                        ) {
-                            Text("Reset Stats")
-                        }
-                    }
-                }
-            }
-        }
-
-        item {
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "Built-in Spam Rules",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                SpamDetector.builtInRuleNames().forEach { ruleName ->
-                    val stat = statsByRule[ruleName]
-                    val chipLabel = if (stat != null && (stat.blockedCount > 0 || stat.overrideCount > 0)) {
-                        "$ruleName • ${stat.blockedCount}💥 ${stat.overrideCount}📥"
-                    } else {
-                        ruleName
-                    }
-                    StatusChip(
-                        label = chipLabel,
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                    )
                 }
             }
         }
@@ -1617,6 +1843,7 @@ private fun QuarantinedMessageCard(
     canRestoreToInbox: Boolean,
     onAllow: () -> Unit,
     onDelete: () -> Unit,
+    onClear: () -> Unit,
 ) {
     val formattedTime = remember(message.timestamp) {
         DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
@@ -1696,9 +1923,9 @@ private fun QuarantinedMessageCard(
                 )
             }
 
-            Row(
+            FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 StatusChip(
                     label = message.matchedRule,
@@ -1714,6 +1941,30 @@ private fun QuarantinedMessageCard(
                     containerColor = MaterialTheme.colorScheme.secondaryContainer,
                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                 )
+                if (message.allowed) {
+                    val dark = isSystemInDarkTheme()
+                    val restoreFailed = message.deletedFromTelephony && !message.restored
+                    val chipBg = when {
+                        restoreFailed -> MaterialTheme.colorScheme.errorContainer
+                        dark -> ShieldGreenContainerDark
+                        else -> ShieldGreenContainerLight
+                    }
+                    val chipFg = when {
+                        restoreFailed -> MaterialTheme.colorScheme.onErrorContainer
+                        dark -> ShieldOnGreenContainerDark
+                        else -> ShieldOnGreenContainerLight
+                    }
+                    val chipText = when {
+                        message.restored -> "Allowed • Restored"
+                        restoreFailed -> "Allowed • Restore Failed"
+                        else -> "Allowed"
+                    }
+                    StatusChip(
+                        label = chipText,
+                        containerColor = chipBg,
+                        contentColor = chipFg,
+                    )
+                }
             }
 
             Text(
@@ -1782,27 +2033,77 @@ private fun QuarantinedMessageCard(
                     }
                 }
                 Spacer(modifier = Modifier.weight(1f))
-                TextButton(
-                    onClick = onDelete,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
-                ) {
-                    Text(
-                        text = "Delete",
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-                Spacer(modifier = Modifier.width(4.dp))
-                OutlinedButton(
-                    onClick = onAllow,
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                ) {
-                    Text(
-                        text = if (canRestoreToInbox) "Allow & Restore" else "Allow",
-                        maxLines = 1,
-                        softWrap = false,
-                    )
+                if (!message.allowed) {
+                    TextButton(
+                        onClick = onDelete,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = "Delete",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    OutlinedButton(
+                        onClick = onAllow,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = if (canRestoreToInbox) "Allow & Restore" else "Allow",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                } else if (message.deletedFromTelephony && !message.restored) {
+                    TextButton(
+                        onClick = onClear,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = "Clear",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    OutlinedButton(
+                        onClick = onAllow,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = "Retry Restore",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                } else {
+                    if (canRestoreToInbox) {
+                        TextButton(
+                            onClick = onAllow,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                        ) {
+                            Text(
+                                text = "Retry Restore",
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
+                    }
+                    OutlinedButton(
+                        onClick = onClear,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            text = "Clear",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
                 }
             }
         }

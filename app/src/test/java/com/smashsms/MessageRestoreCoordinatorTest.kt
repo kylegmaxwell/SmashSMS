@@ -17,7 +17,7 @@ import java.nio.file.Files
 class MessageRestoreCoordinatorTest {
 
     @Test
-    fun allowAndRestoreUsesFullMmsBackupAndCleansUpDirectoryOnSuccess() = runBlocking {
+    fun allowAndRestoreUsesFullMmsBackupAndKeepsMessageUntilCleared() = runBlocking {
         val backupDir = Files.createTempDirectory("full_mms_restore_test_").toFile()
         val imageFile = File(backupDir, "part_0.jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }
         try {
@@ -36,7 +36,8 @@ class MessageRestoreCoordinatorTest {
 
             var fullMmsRestored = false
             var legacyMmsRestored = false
-            var deletedFromRoom = false
+            var markedAllowed: Boolean? = null
+            var markedRestored: Boolean? = null
 
             val outcome = MessageRestoreCoordinator.allowAndRestore(
                 message = message,
@@ -52,9 +53,9 @@ class MessageRestoreCoordinatorTest {
                     true
                 },
                 restoreSms = { true },
-                deleteQuarantinedMessage = { deletedFromRoom = true },
-                deleteBackedUpMedia = { _, mmsPath ->
-                    if (mmsPath != null) File(mmsPath).deleteRecursively()
+                markAllowedAndRestored = { allowed, restored ->
+                    markedAllowed = allowed
+                    markedRestored = restored
                 },
             )
 
@@ -62,15 +63,17 @@ class MessageRestoreCoordinatorTest {
             assertTrue(outcome.restored)
             assertTrue(fullMmsRestored)
             assertFalse(legacyMmsRestored)
-            assertTrue(deletedFromRoom)
-            assertFalse(backupDir.exists())
+            assertEquals(true, markedAllowed)
+            assertEquals(true, markedRestored)
+            assertTrue(backupDir.exists())
+            assertTrue(imageFile.exists())
         } finally {
             backupDir.deleteRecursively()
         }
     }
 
     @Test
-    fun allowAndRestoreUsesMmsRestoreAndCleansUpOnSuccess() = runBlocking {
+    fun allowAndRestoreUsesMmsRestoreAndRetainsMediaForManualClear() = runBlocking {
         val tempImage = File.createTempFile("mms_restore_test_", ".jpg")
         try {
             tempImage.writeBytes(byteArrayOf(1, 2, 3, 4))
@@ -89,8 +92,8 @@ class MessageRestoreCoordinatorTest {
             var allowed = false
             var mmsRestored = false
             var smsRestored = false
-            var deletedFromRoom = false
-            var deletedMediaPath: String? = null
+            var markedAllowed: Boolean? = null
+            var markedRestored: Boolean? = null
 
             val outcome = MessageRestoreCoordinator.allowAndRestore(
                 message = message,
@@ -106,10 +109,9 @@ class MessageRestoreCoordinatorTest {
                     smsRestored = true
                     true
                 },
-                deleteQuarantinedMessage = { deletedFromRoom = true },
-                deleteBackedUpMedia = { path, _ ->
-                    deletedMediaPath = path
-                    if (path != null) File(path).delete()
+                markAllowedAndRestored = { isAllowed, isRestored ->
+                    markedAllowed = isAllowed
+                    markedRestored = isRestored
                 },
             )
 
@@ -118,16 +120,16 @@ class MessageRestoreCoordinatorTest {
             assertTrue(outcome.restored)
             assertTrue(mmsRestored)
             assertFalse(smsRestored)
-            assertTrue(deletedFromRoom)
-            assertEquals(tempImage.absolutePath, deletedMediaPath)
-            assertFalse(tempImage.exists())
+            assertEquals(true, markedAllowed)
+            assertEquals(true, markedRestored)
+            assertTrue(tempImage.exists())
         } finally {
             tempImage.delete()
         }
     }
 
     @Test
-    fun allowAndRestoreKeepsMessageAndMediaWhenMmsRestoreFails() = runBlocking {
+    fun allowAndRestoreMarksAllowedTrueAndRestoredFalseWhenMmsRestoreFails() = runBlocking {
         val tempImage = File.createTempFile("mms_restore_fail_", ".png")
         try {
             tempImage.writeBytes(byteArrayOf(5, 6, 7, 8))
@@ -144,8 +146,8 @@ class MessageRestoreCoordinatorTest {
             )
 
             var allowed = false
-            var deletedFromRoom = false
-            var mediaCleanupCalled = false
+            var markedAllowed: Boolean? = null
+            var markedRestored: Boolean? = null
 
             val outcome = MessageRestoreCoordinator.allowAndRestore(
                 message = message,
@@ -153,15 +155,17 @@ class MessageRestoreCoordinatorTest {
                 allowSenderAndIncrementOverride = { allowed = true },
                 restoreMms = { _, _ -> false },
                 restoreSms = { true },
-                deleteQuarantinedMessage = { deletedFromRoom = true },
-                deleteBackedUpMedia = { _, _ -> mediaCleanupCalled = true },
+                markAllowedAndRestored = { isAllowed, isRestored ->
+                    markedAllowed = isAllowed
+                    markedRestored = isRestored
+                },
             )
 
             assertTrue(allowed)
             assertTrue(outcome.needsRestore)
             assertFalse(outcome.restored)
-            assertFalse(deletedFromRoom)
-            assertFalse(mediaCleanupCalled)
+            assertEquals(true, markedAllowed)
+            assertEquals(false, markedRestored)
             assertTrue(tempImage.exists())
         } finally {
             tempImage.delete()
@@ -169,7 +173,7 @@ class MessageRestoreCoordinatorTest {
     }
 
     @Test
-    fun allowAndRestoreFallsBackToSmsWhenMediaIsAbsent() = runBlocking {
+    fun allowAndRestoreFallsBackToSmsWhenMediaIsAbsentAndSkipsDuplicateAllowOnRetry() = runBlocking {
         val message = QuarantinedMessage(
             id = 13L,
             sender = "+15550109999",
@@ -180,16 +184,20 @@ class MessageRestoreCoordinatorTest {
             deletedFromTelephony = true,
             mediaPath = null,
             mediaMimeType = null,
+            allowed = true,
+            restored = false,
         )
 
+        var allowOverrideCalls = 0
         var mmsRestored = false
         var smsRestored = false
-        var deletedFromRoom = false
+        var markedAllowed: Boolean? = null
+        var markedRestored: Boolean? = null
 
         val outcome = MessageRestoreCoordinator.allowAndRestore(
             message = message,
             isSmsPresentInTelephony = { false },
-            allowSenderAndIncrementOverride = {},
+            allowSenderAndIncrementOverride = { allowOverrideCalls++ },
             restoreMms = { _, _ ->
                 mmsRestored = true
                 true
@@ -198,15 +206,19 @@ class MessageRestoreCoordinatorTest {
                 smsRestored = true
                 true
             },
-            deleteQuarantinedMessage = { deletedFromRoom = true },
-            deleteBackedUpMedia = { _, _ -> },
+            markAllowedAndRestored = { isAllowed, isRestored ->
+                markedAllowed = isAllowed
+                markedRestored = isRestored
+            },
         )
 
+        assertEquals(0, allowOverrideCalls)
         assertTrue(outcome.needsRestore)
         assertTrue(outcome.restored)
         assertFalse(mmsRestored)
         assertTrue(smsRestored)
-        assertTrue(deletedFromRoom)
+        assertEquals(true, markedAllowed)
+        assertEquals(true, markedRestored)
     }
 
     @Test
