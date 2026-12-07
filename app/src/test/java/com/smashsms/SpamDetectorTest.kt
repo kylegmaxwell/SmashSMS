@@ -234,6 +234,39 @@ class SpamDetectorTest {
     }
 
     @Test
+    fun surveyRuleMatchesSurveyAndPollWords() {
+        assertTrue(SpamDetector.builtInRuleNames().contains("Survey"))
+
+        val surveySamples = listOf(
+            "Please take our quick survey.",
+            "Can you answer a 1-question poll?",
+            "SURVEY link enclosed",
+            "Vote in this Poll today",
+        )
+        for (sample in surveySamples) {
+            val match = SpamDetector.detect(sample)
+            assertTrue("Expected Survey match for: $sample", match.isSpam)
+            assertEquals("Survey", match.matchedRule)
+        }
+
+        val nonMatches = listOf(
+            "Watch out for tree pollen today.",
+            "Meet me at Apollo theater.",
+        )
+        for (sample in nonMatches) {
+            assertFalse("Expected non-spam for: $sample", SpamDetector.detect(sample).isSpam)
+        }
+
+        val allowKeywords = listOf(AllowedKeyword(id = 1, keyword = "dentist"))
+        assertFalse(
+            SpamDetector.detect(
+                text = "Corner Dentist: Please complete our quick survey.",
+                allowedKeywords = allowKeywords,
+            ).isSpam,
+        )
+    }
+
+    @Test
     fun defaultAllowKeywordsContainsOnlyDentist() {
         assertEquals(listOf("dentist"), com.smashsms.data.SmashSmsDatabase.DEFAULT_ALLOW_KEYWORDS)
     }

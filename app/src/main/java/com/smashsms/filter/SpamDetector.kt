@@ -49,6 +49,13 @@ object SpamDetector {
                 RegexOption.IGNORE_CASE,
             ),
         ),
+        SpamRule(
+            "Survey",
+            Regex(
+                """\b(?:survey|poll)\b""",
+                RegexOption.IGNORE_CASE,
+            ),
+        ),
     )
 
     fun builtInRuleNames(): List<String> = rules.map { it.name }
