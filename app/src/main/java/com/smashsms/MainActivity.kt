@@ -100,6 +100,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.smashsms.data.AllowedKeyword
 import com.smashsms.data.AllowedSender
 import com.smashsms.data.CustomKeyword
+import com.smashsms.data.DecisionLogDao
 import com.smashsms.data.FilterPreferences
 import com.smashsms.data.MmsMediaBackup
 import com.smashsms.data.QuarantinedMessage
@@ -286,6 +287,7 @@ fun SmashSmsScreen() {
                     val pkgInfo = context.packageManager.getPackageInfo(context.packageName, 0)
                     val allowedSnapshot = allowedDao.getAll()
                     val quarantinedSnapshot = messageDao.getRecent(0L)
+                    val decisionLogsSnapshot = db.decisionLogDao().getAll().take(DecisionLogDao.MAX_ENTRIES)
                     val json = RuleManifest.buildJson(
                         appVersionName = pkgInfo.versionName.orEmpty(),
                         appVersionCode = pkgInfo.longVersionCode,
@@ -299,6 +301,7 @@ fun SmashSmsScreen() {
                         allowedSenders = allowedSnapshot,
                         quarantinedMessages = quarantinedSnapshot,
                         allowedKeywords = allowedKeywords,
+                        decisionLogs = decisionLogsSnapshot,
                     )
                     context.contentResolver.openOutputStream(uri)?.use { out ->
                         out.write(json.toByteArray(Charsets.UTF_8))
@@ -1135,7 +1138,7 @@ private fun RulesTabContent(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "Export rule block/override counts and custom patterns as JSON without message text or phone numbers. Counts reset automatically on new app versions.",
+                        text = "Export rule block/override counts, custom patterns, and the last 10 filter decision logs (including senders and message text) as JSON. Counts reset automatically on new app versions.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1600,7 +1603,7 @@ private fun SetupTabContent(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "Scan the last 24 hours of SMS and active notifications to quarantine or delete spam received before setup.",
+                        text = "Scan the last 24 hours of SMS, MMS, and active notifications to quarantine or delete spam received before setup.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

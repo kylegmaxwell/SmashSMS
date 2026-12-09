@@ -14,8 +14,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AllowedKeyword::class,
         AllowedSender::class,
         RuleStat::class,
+        DecisionLog::class,
     ],
-    version = 7,
+    version = 8,
     exportSchema = false,
 )
 abstract class SmashSmsDatabase : RoomDatabase() {
@@ -24,6 +25,7 @@ abstract class SmashSmsDatabase : RoomDatabase() {
     abstract fun allowedKeywordDao(): AllowedKeywordDao
     abstract fun allowedSenderDao(): AllowedSenderDao
     abstract fun ruleStatDao(): RuleStatDao
+    abstract fun decisionLogDao(): DecisionLogDao
 
     companion object {
         @Volatile
@@ -126,6 +128,26 @@ abstract class SmashSmsDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `decision_logs` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `timestamp` INTEGER NOT NULL,
+                        `source` TEXT NOT NULL,
+                        `sender` TEXT NOT NULL,
+                        `body` TEXT NOT NULL,
+                        `outcome` TEXT NOT NULL,
+                        `reason` TEXT NOT NULL,
+                        `usedFallback` INTEGER NOT NULL,
+                        `deletedFromTelephony` INTEGER NOT NULL
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
         fun getInstance(context: Context): SmashSmsDatabase {
             return instance ?: synchronized(this) {
                 instance ?: Room.databaseBuilder(
@@ -140,6 +162,7 @@ abstract class SmashSmsDatabase : RoomDatabase() {
                         MIGRATION_4_5,
                         MIGRATION_5_6,
                         MIGRATION_6_7,
+                        MIGRATION_7_8,
                     )
                     .addCallback(
                         object : Callback() {

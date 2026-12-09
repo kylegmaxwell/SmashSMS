@@ -10,6 +10,8 @@ import com.smashsms.data.AllowedSender
 import com.smashsms.data.AllowedSenderDao
 import com.smashsms.data.CustomKeyword
 import com.smashsms.data.CustomKeywordDao
+import com.smashsms.data.DecisionLog
+import com.smashsms.data.DecisionLogDao
 import com.smashsms.data.QuarantinedMessage
 import com.smashsms.data.QuarantinedMessageDao
 import com.smashsms.data.RuleStatDao
@@ -33,6 +35,7 @@ class SmashSmsDatabaseTest {
     private lateinit var allowedKeywordDao: AllowedKeywordDao
     private lateinit var allowedDao: AllowedSenderDao
     private lateinit var ruleStatDao: RuleStatDao
+    private lateinit var decisionLogDao: DecisionLogDao
 
     @Before
     fun setUp() {
@@ -45,6 +48,7 @@ class SmashSmsDatabaseTest {
         allowedKeywordDao = db.allowedKeywordDao()
         allowedDao = db.allowedSenderDao()
         ruleStatDao = db.ruleStatDao()
+        decisionLogDao = db.decisionLogDao()
     }
 
     @After
@@ -182,5 +186,25 @@ class SmashSmsDatabaseTest {
         // Calling again does not duplicate, and adding a custom entry prevents re-seeding.
         SmashSmsDatabase.seedDefaultAllowKeywordsIfEmpty(sqliteDb)
         assertEquals(1, allowedKeywordDao.observeAll().first().size)
+    }
+
+    @Test
+    fun decisionLogDaoInsertAndPruneKeepsLatestTen() = runBlocking {
+        for (i in 1..12) {
+            decisionLogDao.insertAndPrune(
+                DecisionLog(
+                    timestamp = i * 1_000L,
+                    source = "Notification",
+                    sender = "+155501000$i",
+                    body = "Synthetic message $i",
+                    outcome = DecisionLogDao.OUTCOME_ALLOWED,
+                    reason = "No rule matched",
+                ),
+            )
+        }
+        val rows = decisionLogDao.getAll()
+        assertEquals(10, rows.size)
+        assertEquals("Synthetic message 12", rows.first().body)
+        assertEquals("Synthetic message 3", rows.last().body)
     }
 }

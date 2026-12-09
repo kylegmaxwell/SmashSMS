@@ -6,10 +6,10 @@ Background SMS/notification spam filter for Android using **Shizuku**, allowing 
 
 - **Contact Safety:** Skips saved contacts via `ContactsContract.PhoneLookup`.
 - **Spam Matching:** Filters non-contact messages against case-insensitive political/cold-text regex rules (`SpamDetector`).
-- **Background Deletion:** Waits briefly for Telephony persistence, then deletes matching SMS rows via Shizuku (`content delete`).
-- **Notification Gatekeeper:** Dismisses matching Google Messages notifications (`NotificationListenerService`) silently, and plays the default notification sound/vibration (respecting ringer mode and DND) only for clean messages.
-- **Quarantine Log:** Saves filtered messages in a local Room database viewable in the app.
-- **Retroactive Catch-Up:** Scan the last 24 hours of SMS and active notifications from the **Setup** tab to catch spam received before setup.
+- **Background Deletion:** Awaits Telephony persistence (`ContentObserver`), then deletes matching SMS/MMS rows via Shizuku (`content delete`).
+- **Notification Gatekeeper:** Dismisses matching Google Messages notifications (`NotificationListenerService`) silently—falling back to full Telephony SMS/MMS inspection when needed—and plays the default notification sound/vibration (respecting ringer mode and DND) only for clean messages.
+- **Quarantine & Decision Logs:** Saves filtered messages in a local Room database viewable in the app, and keeps the last 10 filter decision logs for manifest export.
+- **Retroactive Catch-Up:** Scan the last 24 hours of SMS, MMS, and active notifications from the **Setup** tab to catch spam received before setup.
 
 ## Requirements
 

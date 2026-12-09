@@ -1,15 +1,12 @@
 package com.smashsms.filter
 
-import android.Manifest
 import android.content.Context
-import android.content.pm.PackageManager
-import android.net.Uri
-import android.provider.Telephony
 import android.util.Log
-import androidx.core.content.ContextCompat
 import com.smashsms.data.AllowedKeyword
 import com.smashsms.data.AllowedSender
 import com.smashsms.data.CustomKeyword
+import com.smashsms.data.DecisionLogDao
+import com.smashsms.data.DecisionLogRecorder
 import com.smashsms.data.FilterPreferences
 import com.smashsms.data.MmsMediaBackup
 import com.smashsms.data.QuarantinedMessage
@@ -26,11 +23,6 @@ object RecentMessageScanner {
     private const val TAG = "RecentMessageScanner"
     const val DEFAULT_LOOKBACK_MS = 24L * 60L * 60L * 1000L
     internal const val DEDUP_WINDOW_MS = 60_000L
-    private const val MMS_ADDR_TYPE_FROM = 137
-    private const val MMS_ADDR_TYPE_TO = 151
-    private const val MMS_ADDR_TYPE_CC = 130
-    private const val MMS_INSERT_ADDRESS_TOKEN = "insert-address-token"
-    private const val EPOCH_SECONDS_THRESHOLD = 10_000_000_000L
 
     data class SmsCandidate(
         val id: Long,
@@ -82,6 +74,19 @@ object RecentMessageScanner {
         val seenInBatch = existingQuarantined.toMutableList()
         val contactCache = HashMap<String, Boolean>()
 
+        val config = MessageFilterEvaluator.FilterConfig(
+            allowVerifiedBusinesses = allowVerifiedBusinesses,
+            blockUnknownImages = blockUnknownImages,
+            allowedSenders = allowedSenders,
+            allowedKeywords = allowedKeywords,
+            customKeywords = customKeywords,
+            isContact = { senderNumber, senderDisplay ->
+                val lookup = senderNumber ?: senderDisplay ?: ""
+                val key = AllowedSender.normalize(lookup).ifEmpty { lookup }
+                contactCache.getOrPut(key) { isContact(lookup) }
+            },
+        )
+
         for (candidate in candidates) {
             val sender = candidate.sender.trim()
             val rawBody = candidate.body
@@ -90,33 +95,17 @@ object RecentMessageScanner {
             }
             if (sender.isEmpty() || body.isBlank()) continue
 
-            if (allowVerifiedBusinesses &&
-                VerifiedBusinessDetector.isVerifiedBusiness(
-                    senderNumber = sender.takeIf { ContactChecker.looksLikePhoneNumber(it) },
-                    senderDisplay = sender,
-                )
-            ) {
-                continue
-            }
+            val input = MessageFilterEvaluator.FilterInput(
+                senderNumber = sender.takeIf { ContactChecker.looksLikePhoneNumber(it) },
+                senderDisplay = sender,
+                telephonyBody = rawBody,
+                hasImage = candidate.hasImage,
+                allowUnknownImageBlock = candidate.allowUnknownImageBlock,
+            )
+            val result = MessageFilterEvaluator.evaluateSync(input, config)
+            if (result !is MessageFilterEvaluator.EvaluationResult.Blocked) continue
 
             val normalizedSender = AllowedSender.normalize(sender)
-            val contactMatch = contactCache.getOrPut(normalizedSender.ifEmpty { sender }) {
-                isContact(sender)
-            }
-            if (contactMatch) continue
-
-            if (allowedSenders.any { it.matches(sender) }) continue
-
-            if (SpamDetector.isAllowedByKeyword(rawBody, sender, allowedKeywords)) continue
-
-            val match = SpamDetector.detect(rawBody, customKeywords, allowedKeywords)
-            val matchedRule = when {
-                match.isSpam -> match.matchedRule ?: "Unknown"
-                blockUnknownImages && candidate.hasImage && candidate.allowUnknownImageBlock ->
-                    SpamDetector.RULE_UNKNOWN_IMAGE
-                else -> continue
-            }
-
             val existing = seenInBatch.firstOrNull {
                 AllowedSender.normalize(it.sender) == normalizedSender &&
                     it.body.trim() == body.trim() &&
@@ -134,13 +123,13 @@ object RecentMessageScanner {
                 val normalizedCandidate = candidate.copy(sender = sender, body = body)
                 decisions += ScanDecision.QuarantineNew(
                     candidate = normalizedCandidate,
-                    matchedRule = matchedRule,
+                    matchedRule = result.matchedRule,
                 )
                 seenInBatch += QuarantinedMessage(
                     sender = sender,
                     body = body,
                     timestamp = candidate.timestamp,
-                    matchedRule = matchedRule,
+                    matchedRule = result.matchedRule,
                     source = SOURCE_SCAN_24H,
                     deletedFromTelephony = true,
                 )
@@ -155,10 +144,7 @@ object RecentMessageScanner {
         nowMs: Long = System.currentTimeMillis(),
     ): ScanSummary = withContext(Dispatchers.IO) {
         val cutoffTimestamp = (nowMs - lookbackMs).coerceAtLeast(0L)
-        val hasReadSms = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.READ_SMS,
-        ) == PackageManager.PERMISSION_GRANTED
+        val hasReadSms = TelephonyMessageLookup.hasReadSmsPermission(context)
         val shizukuAvailable = ShizukuHelper.hasPermission()
 
         var scannedCount = 0
@@ -166,8 +152,10 @@ object RecentMessageScanner {
         var deletedCount = 0
 
         if (hasReadSms) {
-            val smsCandidates = queryInboxSince(context, cutoffTimestamp)
-            val mmsCandidates = queryMmsInboxSince(context, cutoffTimestamp)
+            val smsCandidates = TelephonyMessageLookup.querySmsInboxSince(context, cutoffTimestamp)
+                .map { it.toSmsCandidate() }
+            val mmsCandidates = TelephonyMessageLookup.queryMmsInboxSince(context, cutoffTimestamp)
+                .map { it.toSmsCandidate() }
             val candidates = (smsCandidates + mmsCandidates).sortedByDescending { it.timestamp }
             scannedCount = candidates.size
 
@@ -175,6 +163,7 @@ object RecentMessageScanner {
                 val db = SmashSmsDatabase.getInstance(context.applicationContext)
                 RuleStatsTracker.syncVersionIfNeeded(context.applicationContext, db)
                 val dao = db.quarantinedMessageDao()
+                val decisionLogDao = db.decisionLogDao()
                 val ruleStatDao = db.ruleStatDao()
                 val allowedSenders = db.allowedSenderDao().getAll()
                 val allowedKeywords = db.allowedKeywordDao().getEnabled()
@@ -188,7 +177,7 @@ object RecentMessageScanner {
                     allowedSenders = allowedSenders,
                     customKeywords = customKeywords,
                     existingQuarantined = existingRecent,
-                    isContact = { sender -> ContactChecker.isContact(context, sender) },
+                    isContact = { sender -> ContactChecker.isSavedContact(context, sender, sender) },
                     blockUnknownImages = blockUnknownImages,
                     allowVerifiedBusinesses = allowVerifiedBusinesses,
                     allowedKeywords = allowedKeywords,
@@ -234,6 +223,17 @@ object RecentMessageScanner {
                                 ),
                             )
                             ruleStatDao.incrementBlocked(decision.matchedRule, item.timestamp)
+                            DecisionLogRecorder.record(
+                                dao = decisionLogDao,
+                                timestamp = item.timestamp,
+                                source = SOURCE_SCAN_24H,
+                                sender = item.sender,
+                                body = item.body,
+                                outcome = DecisionLogDao.OUTCOME_BLOCKED,
+                                reason = decision.matchedRule,
+                                usedFallback = false,
+                                deletedFromTelephony = deleted,
+                            )
                             quarantinedCount++
                             if (deleted) deletedCount++
                         }
@@ -276,6 +276,10 @@ object RecentMessageScanner {
         }
 
         val notificationSweep = SpamNotificationListenerService.sweepRecentActiveNotifications(cutoffTimestamp)
+        Log.i(
+            TAG,
+            "Completed 24h scan (scanned=$scannedCount, quarantined=$quarantinedCount, deleted=$deletedCount, notifDismissed=${notificationSweep.dismissedCount})",
+        )
 
         ScanSummary(
             scannedSmsCount = scannedCount,
@@ -288,182 +292,15 @@ object RecentMessageScanner {
         )
     }
 
-    internal fun findMatchingMmsIdsForSender(
-        context: Context,
-        normalizedSender: String,
-        sinceTimestampMs: Long,
-    ): List<Long> {
-        if (normalizedSender.isEmpty()) return emptyList()
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            return emptyList()
-        }
-        return queryMmsInboxSince(context, sinceTimestampMs)
-            .filter { AllowedSender.normalize(it.sender) == normalizedSender }
-            .map { it.id }
-    }
-
-    private fun queryInboxSince(context: Context, cutoffTimestamp: Long): List<SmsCandidate> {
-        val results = mutableListOf<SmsCandidate>()
-        try {
-            context.contentResolver.query(
-                Telephony.Sms.Inbox.CONTENT_URI,
-                arrayOf(
-                    Telephony.Sms._ID,
-                    Telephony.Sms.ADDRESS,
-                    Telephony.Sms.BODY,
-                    Telephony.Sms.DATE,
-                ),
-                "${Telephony.Sms.DATE} >= ?",
-                arrayOf(cutoffTimestamp.toString()),
-                "${Telephony.Sms.DATE} DESC",
-            )?.use { cursor ->
-                val idIdx = cursor.getColumnIndex(Telephony.Sms._ID)
-                val addrIdx = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
-                val bodyIdx = cursor.getColumnIndex(Telephony.Sms.BODY)
-                val dateIdx = cursor.getColumnIndex(Telephony.Sms.DATE)
-                while (cursor.moveToNext()) {
-                    val id = if (idIdx >= 0) cursor.getLong(idIdx) else continue
-                    val sender = if (addrIdx >= 0) cursor.getString(addrIdx).orEmpty() else ""
-                    val body = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty() else ""
-                    val date = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
-                    if (sender.isNotBlank() && body.isNotBlank()) {
-                        results += SmsCandidate(
-                            id = id,
-                            sender = sender,
-                            body = body,
-                            timestamp = date,
-                        )
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed querying recent inbox SMS", e)
-        }
-        return results
-    }
-
-    private fun queryMmsInboxSince(context: Context, cutoffTimestamp: Long): List<SmsCandidate> {
-        val results = mutableListOf<SmsCandidate>()
-        val cutoffSeconds = cutoffTimestamp / 1000L
-        try {
-            context.contentResolver.query(
-                Telephony.Mms.Inbox.CONTENT_URI,
-                arrayOf(
-                    Telephony.Mms._ID,
-                    Telephony.Mms.DATE,
-                ),
-                "${Telephony.Mms.DATE} >= ?",
-                arrayOf(cutoffSeconds.toString()),
-                "${Telephony.Mms.DATE} DESC",
-            )?.use { cursor ->
-                val idIdx = cursor.getColumnIndex(Telephony.Mms._ID)
-                val dateIdx = cursor.getColumnIndex(Telephony.Mms.DATE)
-                while (cursor.moveToNext()) {
-                    val id = if (idIdx >= 0) cursor.getLong(idIdx) else continue
-                    val rawDate = if (dateIdx >= 0) cursor.getLong(dateIdx) else 0L
-                    val timestampMs = if (rawDate in 1L until EPOCH_SECONDS_THRESHOLD) {
-                        rawDate * 1000L
-                    } else {
-                        rawDate
-                    }
-                    val addrInfo = queryMmsSenderInfo(context, id) ?: continue
-                    val partInfo = queryMmsParts(context, id)
-                    if (partInfo.text.isNotBlank() || partInfo.hasImage) {
-                        results += SmsCandidate(
-                            id = id,
-                            sender = addrInfo.sender,
-                            body = partInfo.text,
-                            timestamp = timestampMs,
-                            isMms = true,
-                            hasImage = partInfo.hasImage,
-                            allowUnknownImageBlock = addrInfo.toCcCount <= 1,
-                        )
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed querying recent inbox MMS", e)
-        }
-        return results
-    }
-
-    private data class MmsAddressInfo(
-        val sender: String,
-        val toCcCount: Int,
-    )
-
-    private data class MmsPartsInfo(
-        val text: String,
-        val hasImage: Boolean,
-    )
-
-    private fun queryMmsSenderInfo(context: Context, mmsId: Long): MmsAddressInfo? {
-        val addrUri = Uri.withAppendedPath(Telephony.Mms.CONTENT_URI, "$mmsId/addr")
-        var sender: String? = null
-        var toCcCount = 0
-        try {
-            context.contentResolver.query(
-                addrUri,
-                arrayOf(Telephony.Mms.Addr.ADDRESS, Telephony.Mms.Addr.TYPE),
-                null,
-                null,
-                null,
-            )?.use { cursor ->
-                val addrIdx = cursor.getColumnIndex(Telephony.Mms.Addr.ADDRESS)
-                val typeIdx = cursor.getColumnIndex(Telephony.Mms.Addr.TYPE)
-                while (cursor.moveToNext()) {
-                    val address = if (addrIdx >= 0) cursor.getString(addrIdx)?.trim().orEmpty() else ""
-                    val type = if (typeIdx >= 0) cursor.getInt(typeIdx) else -1
-                    if (address.isEmpty() || address.equals(MMS_INSERT_ADDRESS_TOKEN, ignoreCase = true)) {
-                        continue
-                    }
-                    if (type == MMS_ADDR_TYPE_FROM && sender == null) {
-                        sender = address
-                    } else if (type == MMS_ADDR_TYPE_TO || type == MMS_ADDR_TYPE_CC) {
-                        toCcCount++
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed querying MMS addr for id=$mmsId", e)
-        }
-        return sender?.let { MmsAddressInfo(sender = it, toCcCount = toCcCount) }
-    }
-
-    private fun queryMmsParts(context: Context, mmsId: Long): MmsPartsInfo {
-        val partUri = Uri.withAppendedPath(Telephony.Mms.CONTENT_URI, "part")
-        val textParts = mutableListOf<String>()
-        var hasImage = false
-        try {
-            context.contentResolver.query(
-                partUri,
-                arrayOf(Telephony.Mms.Part.CONTENT_TYPE, Telephony.Mms.Part.TEXT),
-                "${Telephony.Mms.Part.MSG_ID} = ?",
-                arrayOf(mmsId.toString()),
-                null,
-            )?.use { cursor ->
-                val ctIdx = cursor.getColumnIndex(Telephony.Mms.Part.CONTENT_TYPE)
-                val textIdx = cursor.getColumnIndex(Telephony.Mms.Part.TEXT)
-                while (cursor.moveToNext()) {
-                    val ct = if (ctIdx >= 0) cursor.getString(ctIdx)?.trim().orEmpty() else ""
-                    if (ct.startsWith("image/", ignoreCase = true)) {
-                        hasImage = true
-                    } else if (ct.equals("text/plain", ignoreCase = true)) {
-                        val text = if (textIdx >= 0) cursor.getString(textIdx)?.trim().orEmpty() else ""
-                        if (text.isNotEmpty()) {
-                            textParts += text
-                        }
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed querying MMS parts for id=$mmsId", e)
-        }
-        return MmsPartsInfo(
-            text = textParts.joinToString("\n"),
+    private fun TelephonyMessageLookup.TelephonyCandidate.toSmsCandidate(): SmsCandidate {
+        return SmsCandidate(
+            id = id,
+            sender = sender,
+            body = body,
+            timestamp = timestamp,
+            isMms = isMms,
             hasImage = hasImage,
+            allowUnknownImageBlock = allowUnknownImageBlock,
         )
     }
 

@@ -11,25 +11,25 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import com.smashsms.data.AllowedSender
+import com.smashsms.data.DecisionLogDao
+import com.smashsms.data.DecisionLogRecorder
 import com.smashsms.data.FilterPreferences
 import com.smashsms.data.MmsMediaBackup
 import com.smashsms.data.QuarantinedMessage
 import com.smashsms.data.RuleStatsTracker
 import com.smashsms.data.SmashSmsDatabase
 import com.smashsms.filter.ContactChecker
-import com.smashsms.filter.RecentMessageScanner
-import com.smashsms.filter.SpamDetector
+import com.smashsms.filter.MessageFilterEvaluator
+import com.smashsms.filter.TelephonyMessageLookup
 import com.smashsms.filter.VerifiedBusinessDetector
 import com.smashsms.shizuku.ShizukuHelper
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
-import kotlin.time.Duration.Companion.milliseconds
 
 class SpamNotificationListenerService : NotificationListenerService() {
 
@@ -53,7 +53,7 @@ class SpamNotificationListenerService : NotificationListenerService() {
 
         serviceScope.launch {
             try {
-                processNotification(sbn = sbn, allowGatekeeperAlert = true)
+                processNotification(sbn = sbn, isLivePost = true)
             } catch (e: Exception) {
                 Log.w(TAG, "Error handling notification", e)
             }
@@ -88,88 +88,164 @@ class SpamNotificationListenerService : NotificationListenerService() {
      */
     private suspend fun processNotification(
         sbn: StatusBarNotification,
-        allowGatekeeperAlert: Boolean,
+        isLivePost: Boolean,
     ): Pair<Boolean, Boolean> {
         val notification = sbn.notification ?: return false to false
         val extracted = NotificationGatekeeper.extractMessageContent(notification)
             ?: return false to false
         val (senderDisplay, senderNumber, body, latestSignature, hasImage) = extracted
-        val isContact = isSavedContact(senderNumber, senderDisplay)
-        val isVerifiedBusiness = if (!isContact &&
-            FilterPreferences.isAllowVerifiedBusinessesEnabled(applicationContext)
-        ) {
-            val mapiConversationKind = extractMapiConversationKind(sbn.key)
-            VerifiedBusinessDetector.isVerifiedBusiness(
-                senderNumber = senderNumber,
-                senderDisplay = senderDisplay,
-                mapiConversationKind = mapiConversationKind,
-            )
+        val timestamp = sbn.postTime.takeIf { it > 0 } ?: System.currentTimeMillis()
+
+        val db = SmashSmsDatabase.getInstance(applicationContext)
+        val allowVerifiedBusinesses = FilterPreferences.isAllowVerifiedBusinessesEnabled(applicationContext)
+        val mapiConversationKind = if (allowVerifiedBusinesses) {
+            extractMapiConversationKind(sbn.key)
         } else {
-            false
+            null
         }
 
-        if (!isContact && !isVerifiedBusiness) {
-            val db = SmashSmsDatabase.getInstance(applicationContext)
-            val allowedSenders = db.allowedSenderDao().getAll()
-            val isAllowed = allowedSenders.any {
-                it.matches(senderNumber) || it.matches(senderDisplay)
-            }
-            val allowedKeywords = db.allowedKeywordDao().getEnabled()
-            val isAllowedByKeyword = SpamDetector.isAllowedByKeyword(
-                body = body,
-                sender = senderDisplay,
-                allowedKeywords = allowedKeywords,
-            )
-            if (!isAllowed && !isAllowedByKeyword) {
-                val customKeywords = db.customKeywordDao().getEnabled()
-                val match = SpamDetector.detect(body, customKeywords, allowedKeywords)
-                val blockImages = FilterPreferences.isBlockUnknownImagesEnabled(applicationContext)
-                val matchedRule = when {
-                    match.isSpam -> match.matchedRule ?: "Unknown"
-                    blockImages && hasImage -> SpamDetector.RULE_UNKNOWN_IMAGE
-                    else -> null
+        val config = MessageFilterEvaluator.FilterConfig(
+            allowVerifiedBusinesses = allowVerifiedBusinesses,
+            blockUnknownImages = FilterPreferences.isBlockUnknownImagesEnabled(applicationContext),
+            allowedSenders = db.allowedSenderDao().getAll(),
+            allowedKeywords = db.allowedKeywordDao().getEnabled(),
+            customKeywords = db.customKeywordDao().getEnabled(),
+            isContact = { num, disp -> ContactChecker.isSavedContact(this, num, disp) },
+        )
+
+        val input = MessageFilterEvaluator.FilterInput(
+            senderNumber = senderNumber,
+            senderDisplay = senderDisplay,
+            notificationBody = body,
+            hasImage = hasImage,
+            mapiConversationKind = mapiConversationKind,
+        )
+
+        val lookbackSince = (timestamp - FALLBACK_LOOKBACK_MS).coerceAtLeast(0L)
+        val evaluation = MessageFilterEvaluator.evaluate(
+            input = input,
+            config = config,
+            fetchTelephonyFallback = {
+                if (isLivePost) {
+                    TelephonyMessageLookup.awaitRecentMessageForSender(
+                        context = applicationContext,
+                        senderNumber = senderNumber,
+                        senderDisplay = senderDisplay,
+                        sinceTimestampMs = lookbackSince,
+                        notificationBody = body,
+                        timeoutMs = TelephonyMessageLookup.DEFAULT_AWAIT_TIMEOUT_MS,
+                    )
+                } else {
+                    TelephonyMessageLookup.findLatestMessageForSender(
+                        context = applicationContext,
+                        senderNumber = senderNumber,
+                        senderDisplay = senderDisplay,
+                        sinceTimestampMs = lookbackSince,
+                        notificationBody = body,
+                    )
                 }
-                if (matchedRule != null) {
-                    cancelNotification(sbn.key)
-                    alertTracker.onRemoved(sbn.key)
-                    val displaySender = senderNumber ?: senderDisplay ?: "Unknown"
+            },
+        )
+
+        val decisionSource = if (evaluation.usedTelephonyFallback) {
+            SOURCE_NOTIFICATION_FALLBACK
+        } else {
+            SOURCE_NOTIFICATION
+        }
+
+        when (evaluation) {
+            is MessageFilterEvaluator.EvaluationResult.Blocked -> {
+                cancelNotification(sbn.key)
+                alertTracker.onRemoved(sbn.key)
+                Log.i(
+                    TAG,
+                    "Notification decision: outcome=BLOCKED rule=${evaluation.matchedRule} " +
+                        "len=${evaluation.inspectedBody.length} fallback=${evaluation.usedTelephonyFallback} " +
+                        "hasImage=${evaluation.hasImage}",
+                )
+
+                val fallbackMatch = evaluation.fallbackMatch
+                val initialQuarantineSource = when {
+                    fallbackMatch == null -> SOURCE_NOTIFICATION
+                    fallbackMatch.isMms -> "MMS"
+                    else -> "SMS"
+                }
+
+                val newlyLogged = logDismissedNotification(
+                    db = db,
+                    sender = evaluation.resolvedSender,
+                    body = evaluation.inspectedBody,
+                    timestamp = timestamp,
+                    matchedRule = evaluation.matchedRule,
+                    source = initialQuarantineSource,
+                )
+
+                DecisionLogRecorder.record(
+                    dao = db.decisionLogDao(),
+                    timestamp = timestamp,
+                    source = decisionSource,
+                    sender = evaluation.resolvedSender,
+                    body = evaluation.inspectedBody,
+                    outcome = DecisionLogDao.OUTCOME_BLOCKED,
+                    reason = evaluation.matchedRule,
+                    usedFallback = evaluation.usedTelephonyFallback,
+                    deletedFromTelephony = false,
+                )
+
+                if (fallbackMatch != null) {
+                    deleteKnownTelephonyMessage(
+                        db = db,
+                        fallbackMatch = fallbackMatch,
+                        sender = evaluation.resolvedSender,
+                        body = evaluation.inspectedBody,
+                        timestamp = timestamp,
+                        matchedRule = evaluation.matchedRule,
+                        decisionSource = decisionSource,
+                    )
+                } else if (senderNumber != null || ContactChecker.looksLikePhoneNumber(evaluation.resolvedSender)) {
+                    scheduleMmsDeleteIfPresent(
+                        sender = evaluation.resolvedSender,
+                        body = evaluation.inspectedBody,
+                        timestamp = timestamp,
+                        matchedRule = evaluation.matchedRule,
+                        decisionSource = decisionSource,
+                    )
+                }
+                return true to newlyLogged
+            }
+
+            is MessageFilterEvaluator.EvaluationResult.Allowed -> {
+                if (isLivePost) {
                     Log.i(
                         TAG,
-                        "Dismissed Google Messages notification from $displaySender (rule=$matchedRule, hasImage=$hasImage)",
+                        "Notification decision: outcome=ALLOWED reason=${evaluation.reason.label} " +
+                            "len=${evaluation.inspectedBody.length} fallback=${evaluation.usedTelephonyFallback}",
                     )
-                    val timestamp = sbn.postTime.takeIf { it > 0 } ?: System.currentTimeMillis()
-                    val newlyLogged = logDismissedNotification(
-                        sender = displaySender,
-                        body = body,
+                    DecisionLogRecorder.record(
+                        dao = db.decisionLogDao(),
                         timestamp = timestamp,
-                        matchedRule = matchedRule,
+                        source = decisionSource,
+                        sender = evaluation.resolvedSender,
+                        body = evaluation.inspectedBody,
+                        outcome = DecisionLogDao.OUTCOME_ALLOWED,
+                        reason = evaluation.detail,
+                        usedFallback = evaluation.usedTelephonyFallback,
+                        deletedFromTelephony = false,
                     )
-                    if (senderNumber != null || ContactChecker.looksLikePhoneNumber(displaySender)) {
-                        scheduleMmsDeleteIfPresent(
-                            sender = displaySender,
-                            body = body,
-                            timestamp = timestamp,
-                        )
+                    val shouldAlert = alertTracker.shouldAlert(
+                        key = sbn.key,
+                        flags = notification.flags,
+                        postTime = sbn.postTime,
+                        nowMs = System.currentTimeMillis(),
+                        latestSignature = latestSignature,
+                    )
+                    if (shouldAlert) {
+                        alertCleanMessage(sbn)
                     }
-                    return true to newlyLogged
                 }
+                return false to false
             }
         }
-
-        if (allowGatekeeperAlert) {
-            // Clean message (saved contact, allowed sender, or non-spam): gatekeeper alert.
-            val shouldAlert = alertTracker.shouldAlert(
-                key = sbn.key,
-                flags = notification.flags,
-                postTime = sbn.postTime,
-                nowMs = System.currentTimeMillis(),
-                latestSignature = latestSignature,
-            )
-            if (shouldAlert) {
-                alertCleanMessage(sbn)
-            }
-        }
-        return false to false
     }
 
     private suspend fun sweepActiveNotifications(cutoffTimestamp: Long): NotificationSweepResult {
@@ -187,12 +263,12 @@ class SpamNotificationListenerService : NotificationListenerService() {
             try {
                 val (wasDismissed, wasLogged) = processNotification(
                     sbn = sbn,
-                    allowGatekeeperAlert = false,
+                    isLivePost = false,
                 )
                 if (wasDismissed) dismissed++
                 if (wasLogged) newlyLogged++
             } catch (e: Exception) {
-                Log.w(TAG, "Error sweeping active notification ${sbn.key}", e)
+                Log.w(TAG, "Error sweeping active notification", e)
             }
         }
         return NotificationSweepResult(
@@ -267,17 +343,18 @@ class SpamNotificationListenerService : NotificationListenerService() {
     }
 
     private suspend fun logDismissedNotification(
+        db: SmashSmsDatabase,
         sender: String,
         body: String,
         timestamp: Long,
         matchedRule: String,
+        source: String,
     ): Boolean {
         return try {
-            val db = SmashSmsDatabase.getInstance(applicationContext)
             RuleStatsTracker.syncVersionIfNeeded(applicationContext, db)
             val dao = db.quarantinedMessageDao()
             val normalizedSender = AllowedSender.normalize(sender)
-            val alreadyLogged = dao.getRecent(timestamp - DEDUP_WINDOW_MS).any {
+            val alreadyLogged = dao.getRecent((timestamp - DEDUP_WINDOW_MS).coerceAtLeast(0L)).any {
                 AllowedSender.normalize(it.sender) == normalizedSender &&
                     it.body.trim() == body.trim() &&
                     abs(it.timestamp - timestamp) <= DEDUP_WINDOW_MS
@@ -289,7 +366,7 @@ class SpamNotificationListenerService : NotificationListenerService() {
                         body = body,
                         timestamp = timestamp,
                         matchedRule = matchedRule,
-                        source = "Notification",
+                        source = source,
                         deletedFromTelephony = false,
                     ),
                 )
@@ -304,20 +381,84 @@ class SpamNotificationListenerService : NotificationListenerService() {
         }
     }
 
+    private fun deleteKnownTelephonyMessage(
+        db: SmashSmsDatabase,
+        fallbackMatch: MessageFilterEvaluator.TelephonyFallbackMatch,
+        sender: String,
+        body: String,
+        timestamp: Long,
+        matchedRule: String,
+        decisionSource: String,
+    ) {
+        serviceScope.launch {
+            try {
+                if (!ShizukuHelper.hasPermission()) return@launch
+                if (fallbackMatch.isMms) {
+                    val backedUpMms = MmsMediaBackup.backupFullMms(
+                        applicationContext,
+                        fallbackMatch.messageId,
+                        sender,
+                    )
+                    val deleted = ShizukuHelper.deleteMmsById(fallbackMatch.messageId)
+                    if (deleted) {
+                        updateDeletedStatus(
+                            db = db,
+                            sender = sender,
+                            body = body,
+                            timestamp = timestamp,
+                            source = "MMS",
+                            matchedRule = matchedRule,
+                            decisionSource = decisionSource,
+                            usedFallback = true,
+                            backedUpMms = backedUpMms,
+                        )
+                        Log.i(TAG, "Deleted MMS via fallback lookup (id=${fallbackMatch.messageId})")
+                    } else {
+                        MmsMediaBackup.deleteMessageMedia(
+                            context = applicationContext,
+                            mediaPath = backedUpMms?.primaryImagePath,
+                            mmsBackupPath = backedUpMms?.backupDirPath,
+                        )
+                    }
+                } else {
+                    val deleted = ShizukuHelper.deleteSmsById(fallbackMatch.messageId)
+                    if (deleted) {
+                        updateDeletedStatus(
+                            db = db,
+                            sender = sender,
+                            body = body,
+                            timestamp = timestamp,
+                            source = "SMS",
+                            matchedRule = matchedRule,
+                            decisionSource = decisionSource,
+                            usedFallback = true,
+                            backedUpMms = null,
+                        )
+                        Log.i(TAG, "Deleted SMS via fallback lookup (id=${fallbackMatch.messageId})")
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed deleting Telephony message from fallback", e)
+            }
+        }
+    }
+
     private fun scheduleMmsDeleteIfPresent(
         sender: String,
         body: String,
         timestamp: Long,
+        matchedRule: String,
+        decisionSource: String,
     ) {
         serviceScope.launch {
             try {
-                delay(MMS_TELEPHONY_WRITE_DELAY)
                 if (!ShizukuHelper.hasPermission()) return@launch
                 val normalizedSender = AllowedSender.normalize(sender)
-                val matchingMmsIds = RecentMessageScanner.findMatchingMmsIdsForSender(
+                val matchingMmsIds = TelephonyMessageLookup.awaitMatchingMmsIdsForSender(
                     context = applicationContext,
                     normalizedSender = normalizedSender,
                     sinceTimestampMs = (timestamp - DEDUP_WINDOW_MS).coerceAtLeast(0L),
+                    timeoutMs = TelephonyMessageLookup.DEFAULT_AWAIT_TIMEOUT_MS,
                 )
                 if (matchingMmsIds.isEmpty()) return@launch
                 var anyDeleted = false
@@ -330,31 +471,20 @@ class SpamNotificationListenerService : NotificationListenerService() {
                         anyDeleted = true
                     }
                 }
+                val db = SmashSmsDatabase.getInstance(applicationContext)
                 if (anyDeleted) {
-                    val dao = SmashSmsDatabase.getInstance(applicationContext).quarantinedMessageDao()
-                    val existing = dao.getRecent(timestamp - DEDUP_WINDOW_MS).firstOrNull {
-                        AllowedSender.normalize(it.sender) == normalizedSender &&
-                            it.body.trim() == body.trim() &&
-                            !it.deletedFromTelephony
-                    }
-                    if (existing != null) {
-                        dao.updateDeliveryStatus(
-                            id = existing.id,
-                            sender = sender,
-                            source = "MMS",
-                            deletedFromTelephony = true,
-                            mediaPath = backedUpMms?.primaryImagePath,
-                            mediaMimeType = backedUpMms?.primaryImageMimeType,
-                            mmsBackupPath = backedUpMms?.backupDirPath,
-                        )
-                    } else {
-                        MmsMediaBackup.deleteMessageMedia(
-                            context = applicationContext,
-                            mediaPath = backedUpMms?.primaryImagePath,
-                            mmsBackupPath = backedUpMms?.backupDirPath,
-                        )
-                    }
-                    Log.i(TAG, "Deleted MMS from $sender (ids=$matchingMmsIds)")
+                    updateDeletedStatus(
+                        db = db,
+                        sender = sender,
+                        body = body,
+                        timestamp = timestamp,
+                        source = "MMS",
+                        matchedRule = matchedRule,
+                        decisionSource = decisionSource,
+                        usedFallback = false,
+                        backedUpMms = backedUpMms,
+                    )
+                    Log.i(TAG, "Deleted MMS (count=${matchingMmsIds.size})")
                 } else {
                     MmsMediaBackup.deleteMessageMedia(
                         context = applicationContext,
@@ -363,24 +493,57 @@ class SpamNotificationListenerService : NotificationListenerService() {
                     )
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Failed delayed MMS deletion check", e)
+                Log.w(TAG, "Failed reactive MMS deletion check", e)
             }
         }
     }
 
-    private fun isSavedContact(senderNumber: String?, senderDisplay: String?): Boolean {
-        if (!senderNumber.isNullOrBlank() && ContactChecker.isContact(this, senderNumber)) {
-            return true
+    private suspend fun updateDeletedStatus(
+        db: SmashSmsDatabase,
+        sender: String,
+        body: String,
+        timestamp: Long,
+        source: String,
+        matchedRule: String,
+        decisionSource: String,
+        usedFallback: Boolean,
+        backedUpMms: MmsMediaBackup.BackedUpMms?,
+    ) {
+        val dao = db.quarantinedMessageDao()
+        val normalizedSender = AllowedSender.normalize(sender)
+        val existing = dao.getRecent((timestamp - DEDUP_WINDOW_MS).coerceAtLeast(0L)).firstOrNull {
+            AllowedSender.normalize(it.sender) == normalizedSender &&
+                it.body.trim() == body.trim() &&
+                !it.deletedFromTelephony
         }
-        if (!senderDisplay.isNullOrBlank()) {
-            if (ContactChecker.looksLikePhoneNumber(senderDisplay)) {
-                return ContactChecker.isContact(this, senderDisplay)
-            }
-            if (ContactChecker.isContactByDisplayName(this, senderDisplay)) {
-                return true
-            }
+        if (existing != null) {
+            dao.updateDeliveryStatus(
+                id = existing.id,
+                sender = sender,
+                source = source,
+                deletedFromTelephony = true,
+                mediaPath = backedUpMms?.primaryImagePath,
+                mediaMimeType = backedUpMms?.primaryImageMimeType,
+                mmsBackupPath = backedUpMms?.backupDirPath,
+            )
+        } else {
+            MmsMediaBackup.deleteMessageMedia(
+                context = applicationContext,
+                mediaPath = backedUpMms?.primaryImagePath,
+                mmsBackupPath = backedUpMms?.backupDirPath,
+            )
         }
-        return false
+        DecisionLogRecorder.record(
+            dao = db.decisionLogDao(),
+            timestamp = timestamp,
+            source = decisionSource,
+            sender = sender,
+            body = body,
+            outcome = DecisionLogDao.OUTCOME_BLOCKED,
+            reason = matchedRule,
+            usedFallback = usedFallback,
+            deletedFromTelephony = true,
+        )
     }
 
     private fun extractMapiConversationKind(key: String): Int? {
@@ -398,8 +561,10 @@ class SpamNotificationListenerService : NotificationListenerService() {
     companion object {
         private const val TAG = "SpamNotificationListener"
         private const val GOOGLE_MESSAGES_PACKAGE = "com.google.android.apps.messaging"
+        private const val SOURCE_NOTIFICATION = "Notification"
+        private const val SOURCE_NOTIFICATION_FALLBACK = "Notification (Fallback)"
         private const val DEDUP_WINDOW_MS = 60_000L
-        private val MMS_TELEPHONY_WRITE_DELAY = 1500.milliseconds
+        private const val FALLBACK_LOOKBACK_MS = 30_000L
         private val VIBRATION_PATTERN_MS = longArrayOf(0L, 200L, 100L, 200L)
 
         @Volatile

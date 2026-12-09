@@ -49,7 +49,7 @@ object ContactChecker {
             Log.w(TAG, "SecurityException querying PhoneLookup", e)
             true
         } catch (e: Exception) {
-            Log.w(TAG, "Error querying PhoneLookup for $normalized", e)
+            Log.w(TAG, "Error querying PhoneLookup", e)
             false
         }
     }
@@ -74,9 +74,24 @@ object ContactChecker {
                 cursor.moveToFirst()
             } ?: false
         } catch (e: Exception) {
-            Log.w(TAG, "Error querying Contacts display name for $trimmed", e)
+            Log.w(TAG, "Error querying Contacts display name", e)
             false
         }
+    }
+
+    fun isSavedContact(context: Context, senderNumber: String?, senderDisplay: String?): Boolean {
+        if (!senderNumber.isNullOrBlank() && isContact(context, senderNumber)) {
+            return true
+        }
+        if (!senderDisplay.isNullOrBlank()) {
+            if (looksLikePhoneNumber(senderDisplay)) {
+                return isContact(context, senderDisplay)
+            }
+            if (isContactByDisplayName(context, senderDisplay)) {
+                return true
+            }
+        }
+        return false
     }
 
     internal fun looksLikePhoneNumber(value: String): Boolean {

@@ -51,7 +51,7 @@ object RuleStatsTracker {
 }
 
 object RuleManifest {
-    const val SCHEMA_VERSION = 2
+    const val SCHEMA_VERSION = 3
 
     fun buildJson(
         appVersionName: String,
@@ -67,6 +67,7 @@ object RuleManifest {
         quarantinedMessages: List<QuarantinedMessage> = emptyList(),
         exportedAtIso: String = Instant.now().toString(),
         allowedKeywords: List<AllowedKeyword> = emptyList(),
+        decisionLogs: List<DecisionLog> = emptyList(),
     ): String {
         val statsByRule = stats.associateBy { it.ruleName }
         val builtInSet = builtInRuleNames.toSet()
@@ -169,6 +170,23 @@ object RuleManifest {
                     "\"blockedCount\": ${stat.blockedCount}, " +
                     "\"overrideCount\": ${stat.overrideCount}, " +
                     "\"lastTriggeredAt\": ${formatTimestampJson(stat.lastUpdatedAt)} }$comma",
+            )
+        }
+        sb.appendLine("  ],")
+
+        val recentLogs = decisionLogs.take(DecisionLogDao.MAX_ENTRIES)
+        sb.appendLine("  \"recentDecisionLogs\": [")
+        recentLogs.forEachIndexed { index, entry ->
+            val comma = if (index < recentLogs.lastIndex) "," else ""
+            sb.appendLine(
+                "    { \"timestamp\": ${formatTimestampJson(entry.timestamp)}, " +
+                    "\"source\": ${jsonString(entry.source)}, " +
+                    "\"sender\": ${jsonString(entry.sender)}, " +
+                    "\"body\": ${jsonString(entry.body)}, " +
+                    "\"outcome\": ${jsonString(entry.outcome)}, " +
+                    "\"reason\": ${jsonString(entry.reason)}, " +
+                    "\"usedFallback\": ${entry.usedFallback}, " +
+                    "\"deletedFromTelephony\": ${entry.deletedFromTelephony} }$comma",
             )
         }
         sb.appendLine("  ]")

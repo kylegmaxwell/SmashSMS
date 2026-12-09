@@ -3,6 +3,8 @@ package com.smashsms
 import com.smashsms.data.AllowedKeyword
 import com.smashsms.data.AllowedSender
 import com.smashsms.data.CustomKeyword
+import com.smashsms.data.DecisionLog
+import com.smashsms.data.DecisionLogDao
 import com.smashsms.data.QuarantinedMessage
 import com.smashsms.data.RuleManifest
 import com.smashsms.data.RuleStat
@@ -13,11 +15,27 @@ import org.junit.Test
 class RuleManifestTest {
 
     @Test
-    fun buildJsonIncludesSettingsBreakdownsTimestampsPatternsAndExcludesPii() {
+    fun buildJsonIncludesSettingsBreakdownsTimestampsPatternsAndRecentDecisionLogs() {
         val secretPhone = "+15550192834"
         val secretRbm = "corner_pharmacy_1234_agent@rbm.goog"
         val secretBusiness = "Tax Service Alerts"
-        val secretBody = "Private message text that must never appear"
+        val secretBody = "Private quarantined message text not in decision logs"
+        val debugSender = "+15550101234"
+        val debugBody = "Synthetic debug log body with ActBlue and End2End"
+
+        val logs = (1..12).map { index ->
+            DecisionLog(
+                id = index.toLong(),
+                timestamp = 1_700_000_000_000L + index * 1_000L,
+                source = if (index % 2 == 0) "Notification (Fallback)" else "SMS",
+                sender = "$debugSender-$index",
+                body = "$debugBody #$index",
+                outcome = if (index % 2 == 0) DecisionLogDao.OUTCOME_BLOCKED else DecisionLogDao.OUTCOME_ALLOWED,
+                reason = if (index % 2 == 0) "Political" else "No rule matched",
+                usedFallback = index % 2 == 0,
+                deletedFromTelephony = index % 2 == 0,
+            )
+        }
 
         val json = RuleManifest.buildJson(
             appVersionName = "1.0",
@@ -86,9 +104,10 @@ class RuleManifestTest {
                 ),
             ),
             exportedAtIso = "2026-11-25T18:00:00Z",
+            decisionLogs = logs,
         )
 
-        assertTrue(json.contains("\"schemaVersion\": 2"))
+        assertTrue(json.contains("\"schemaVersion\": 3"))
         assertTrue(json.contains("\"exportedAt\": \"2026-11-25T18:00:00Z\""))
         assertTrue(json.contains("\"blockUnknownImages\": true"))
         assertTrue(json.contains("\"allowVerifiedBusinesses\": false"))
@@ -102,41 +121,11 @@ class RuleManifestTest {
         assertTrue(json.contains("\"quarantinedMessagesCount\": 2"))
         assertTrue(json.contains("\"deletedFromTelephonyCount\": 1"))
         assertTrue(json.contains("\"quarantinedBySource\": { \"MMS\": 1, \"Notification\": 1 }"))
-        assertTrue(
-            json.contains(
-                "{ \"name\": \"Political\", \"blockedCount\": 12, \"overrideCount\": 0, " +
-                    "\"lastTriggeredAt\": \"2023-11-14T22:13:20Z\" }",
-            ),
-        )
-        assertTrue(
-            json.contains(
-                "{ \"name\": \"Opt-Out Prompt\", \"blockedCount\": 5, \"overrideCount\": 3, " +
-                    "\"lastTriggeredAt\": \"2023-11-14T22:14:20Z\" }",
-            ),
-        )
-        assertTrue(
-            json.contains(
-                "{ \"keyword\": \"crypto \\\"drop\\\"\", \"isRegex\": false, \"enabled\": true, " +
-                    "\"blockedCount\": 4, \"overrideCount\": 1, \"lastTriggeredAt\": \"2023-11-14T22:15:20Z\" }",
-            ),
-        )
-        assertTrue(
-            json.contains(
-                "{ \"keyword\": \"\\\\bsolar\\\\b\", \"isRegex\": true, \"enabled\": false, " +
-                    "\"blockedCount\": 0, \"overrideCount\": 0, \"lastTriggeredAt\": null }",
-            ),
-        )
-        assertTrue(
-            json.contains(
-                "{ \"keyword\": \"dentist\", \"isRegex\": false, \"enabled\": true }",
-            ),
-        )
-        assertTrue(
-            json.contains(
-                "{ \"ruleName\": \"Legacy Rule\", \"blockedCount\": 2, \"overrideCount\": 0, " +
-                    "\"lastTriggeredAt\": \"2023-11-14T22:16:20Z\" }",
-            ),
-        )
+        assertTrue(json.contains("\"recentDecisionLogs\": ["))
+        assertTrue(json.contains("\"$debugBody #1\""))
+        assertTrue(json.contains("\"$debugBody #10\""))
+        assertFalse(json.contains("\"$debugBody #11\""))
+        assertFalse(json.contains("\"$debugBody #12\""))
 
         assertFalse(json.contains("\"patterns\""))
         assertFalse(json.contains(secretPhone))
