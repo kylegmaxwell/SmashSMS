@@ -3,8 +3,10 @@ package com.smashsms
 import com.smashsms.data.DecisionLog
 import com.smashsms.data.DecisionLogDao
 import com.smashsms.data.DecisionLogRecorder
+import com.smashsms.filter.MessageFilterEvaluator
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -56,6 +58,37 @@ class DecisionLogRecorderTest {
         override suspend fun clearAll() {
             items.clear()
         }
+    }
+
+    @Test
+    fun shouldRecordSkipsSavedContactsButKeepsOtherOutcomes() {
+        val contactAllowed = MessageFilterEvaluator.EvaluationResult.Allowed(
+            reason = MessageFilterEvaluator.AllowReason.SAVED_CONTACT,
+            detail = MessageFilterEvaluator.AllowReason.SAVED_CONTACT.label,
+            resolvedSender = "Friend Name",
+            inspectedBody = "Hey!",
+            usedTelephonyFallback = false,
+        )
+        val noRuleAllowed = contactAllowed.copy(
+            reason = MessageFilterEvaluator.AllowReason.NO_RULE_MATCHED,
+            detail = MessageFilterEvaluator.AllowReason.NO_RULE_MATCHED.label,
+        )
+        val verifiedBusinessAllowed = contactAllowed.copy(
+            reason = MessageFilterEvaluator.AllowReason.VERIFIED_BUSINESS,
+            detail = MessageFilterEvaluator.AllowReason.VERIFIED_BUSINESS.label,
+        )
+        val blocked = MessageFilterEvaluator.EvaluationResult.Blocked(
+            matchedRule = "Political",
+            resolvedSender = "+15550101234",
+            inspectedBody = "Chip in today!",
+            usedTelephonyFallback = false,
+            hasImage = false,
+        )
+
+        assertFalse(DecisionLogRecorder.shouldRecord(contactAllowed))
+        assertTrue(DecisionLogRecorder.shouldRecord(noRuleAllowed))
+        assertTrue(DecisionLogRecorder.shouldRecord(verifiedBusinessAllowed))
+        assertTrue(DecisionLogRecorder.shouldRecord(blocked))
     }
 
     @Test

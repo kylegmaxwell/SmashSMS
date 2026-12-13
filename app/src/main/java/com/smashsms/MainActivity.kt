@@ -1547,7 +1547,7 @@ private fun SetupTabContent(
             val shizukuSubtitle = when {
                 status.shizukuGranted -> "Authorized via Shizuku"
                 status.shizukuRunning -> "Shizuku running — tap to authorize deletion"
-                else -> "Shizuku service not detected — start Shizuku first"
+                else -> "Not running — needed to delete blocked spam from Google Messages and restore false positives"
             }
             val shizukuLabel = when {
                 status.shizukuGranted -> "Authorized"

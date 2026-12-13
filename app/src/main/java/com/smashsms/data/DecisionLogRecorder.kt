@@ -1,9 +1,15 @@
 package com.smashsms.data
 
+import com.smashsms.filter.MessageFilterEvaluator
 import kotlin.math.abs
 
 internal object DecisionLogRecorder {
     private const val DEDUP_WINDOW_MS = 60_000L
+
+    fun shouldRecord(result: MessageFilterEvaluator.EvaluationResult): Boolean {
+        return result !is MessageFilterEvaluator.EvaluationResult.Allowed ||
+            result.reason != MessageFilterEvaluator.AllowReason.SAVED_CONTACT
+    }
 
     suspend fun record(
         dao: DecisionLogDao,

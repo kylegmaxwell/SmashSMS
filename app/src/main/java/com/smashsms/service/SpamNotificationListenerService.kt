@@ -221,17 +221,19 @@ class SpamNotificationListenerService : NotificationListenerService() {
                         "Notification decision: outcome=ALLOWED reason=${evaluation.reason.label} " +
                             "len=${evaluation.inspectedBody.length} fallback=${evaluation.usedTelephonyFallback}",
                     )
-                    DecisionLogRecorder.record(
-                        dao = db.decisionLogDao(),
-                        timestamp = timestamp,
-                        source = decisionSource,
-                        sender = evaluation.resolvedSender,
-                        body = evaluation.inspectedBody,
-                        outcome = DecisionLogDao.OUTCOME_ALLOWED,
-                        reason = evaluation.detail,
-                        usedFallback = evaluation.usedTelephonyFallback,
-                        deletedFromTelephony = false,
-                    )
+                    if (DecisionLogRecorder.shouldRecord(evaluation)) {
+                        DecisionLogRecorder.record(
+                            dao = db.decisionLogDao(),
+                            timestamp = timestamp,
+                            source = decisionSource,
+                            sender = evaluation.resolvedSender,
+                            body = evaluation.inspectedBody,
+                            outcome = DecisionLogDao.OUTCOME_ALLOWED,
+                            reason = evaluation.detail,
+                            usedFallback = evaluation.usedTelephonyFallback,
+                            deletedFromTelephony = false,
+                        )
+                    }
                     val shouldAlert = alertTracker.shouldAlert(
                         key = sbn.key,
                         flags = notification.flags,

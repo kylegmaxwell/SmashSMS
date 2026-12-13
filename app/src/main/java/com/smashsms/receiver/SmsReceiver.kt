@@ -157,17 +157,19 @@ class SmsReceiver : BroadcastReceiver() {
                         }
 
                         is MessageFilterEvaluator.EvaluationResult.Allowed -> {
-                            DecisionLogRecorder.record(
-                                dao = decisionLogDao,
-                                timestamp = item.timestamp,
-                                source = "SMS",
-                                sender = item.sender,
-                                body = item.body,
-                                outcome = DecisionLogDao.OUTCOME_ALLOWED,
-                                reason = result.detail,
-                                usedFallback = false,
-                                deletedFromTelephony = false,
-                            )
+                            if (DecisionLogRecorder.shouldRecord(result)) {
+                                DecisionLogRecorder.record(
+                                    dao = decisionLogDao,
+                                    timestamp = item.timestamp,
+                                    source = "SMS",
+                                    sender = item.sender,
+                                    body = item.body,
+                                    outcome = DecisionLogDao.OUTCOME_ALLOWED,
+                                    reason = result.detail,
+                                    usedFallback = false,
+                                    deletedFromTelephony = false,
+                                )
+                            }
                             Log.i(
                                 TAG,
                                 "SMS decision: outcome=ALLOWED reason=${result.reason.label} len=${item.body.length}",
