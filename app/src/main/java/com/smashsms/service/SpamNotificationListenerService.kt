@@ -401,7 +401,7 @@ class SpamNotificationListenerService : NotificationListenerService() {
                         fallbackMatch.messageId,
                         sender,
                     )
-                    val deleted = ShizukuHelper.deleteMmsById(fallbackMatch.messageId)
+                    val deleted = ShizukuHelper.deleteMmsById(fallbackMatch.messageId, applicationContext)
                     if (deleted) {
                         updateDeletedStatus(
                             db = db,
@@ -423,7 +423,7 @@ class SpamNotificationListenerService : NotificationListenerService() {
                         )
                     }
                 } else {
-                    val deleted = ShizukuHelper.deleteSmsById(fallbackMatch.messageId)
+                    val deleted = ShizukuHelper.deleteSmsById(fallbackMatch.messageId, applicationContext)
                     if (deleted) {
                         updateDeletedStatus(
                             db = db,
@@ -469,7 +469,7 @@ class SpamNotificationListenerService : NotificationListenerService() {
                     if (backedUpMms == null) {
                         backedUpMms = MmsMediaBackup.backupFullMms(applicationContext, mmsId, sender)
                     }
-                    if (ShizukuHelper.deleteMmsById(mmsId)) {
+                    if (ShizukuHelper.deleteMmsById(mmsId, applicationContext)) {
                         anyDeleted = true
                     }
                 }

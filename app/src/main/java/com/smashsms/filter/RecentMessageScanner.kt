@@ -194,9 +194,9 @@ object RecentMessageScanner {
                             }
                             val deleted = if (shizukuAvailable) {
                                 if (item.isMms) {
-                                    ShizukuHelper.deleteMmsById(item.id)
+                                    ShizukuHelper.deleteMmsById(item.id, context)
                                 } else {
-                                    ShizukuHelper.deleteSmsById(item.id)
+                                    ShizukuHelper.deleteSmsById(item.id, context)
                                 }
                             } else {
                                 false
@@ -246,9 +246,9 @@ object RecentMessageScanner {
                                     null
                                 }
                                 val deleted = if (item.isMms) {
-                                    ShizukuHelper.deleteMmsById(item.id)
+                                    ShizukuHelper.deleteMmsById(item.id, context)
                                 } else {
-                                    ShizukuHelper.deleteSmsById(item.id)
+                                    ShizukuHelper.deleteSmsById(item.id, context)
                                 }
                                 if (deleted) {
                                     dao.updateDeliveryStatus(

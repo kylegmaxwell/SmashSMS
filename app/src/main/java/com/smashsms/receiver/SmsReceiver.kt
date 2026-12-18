@@ -104,7 +104,7 @@ class SmsReceiver : BroadcastReceiver() {
                                 )
                                 var anyDeleted = false
                                 for (smsId in matchingIds) {
-                                    if (ShizukuHelper.deleteSmsById(smsId)) {
+                                    if (ShizukuHelper.deleteSmsById(smsId, appContext)) {
                                         anyDeleted = true
                                     }
                                 }

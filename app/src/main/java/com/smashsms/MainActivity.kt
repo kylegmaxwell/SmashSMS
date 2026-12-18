@@ -251,6 +251,7 @@ fun SmashSmsScreen() {
     var status by remember { mutableStateOf(readSetupStatus(context)) }
     var isScanningRecent by remember { mutableStateOf(false) }
     var pendingDeleteIds by remember { mutableStateOf(emptySet<Long>()) }
+    var restoringMessageIds by remember { mutableStateOf(emptySet<Long>()) }
     val visibleQuarantinedMessages = remember(quarantinedMessages, pendingDeleteIds) {
         quarantinedMessages.filterNot { it.id in pendingDeleteIds }
     }
@@ -397,64 +398,71 @@ fun SmashSmsScreen() {
             context.startActivity(intent)
         },
         onAllowMessage = { message ->
-            coroutineScope.launch {
-                val outcome = withContext(Dispatchers.IO) {
-                    MessageRestoreCoordinator.allowAndRestore(
-                        message = message,
-                        isSmsPresentInTelephony = {
-                            isSmsPresentInTelephony(context, message.sender, message.body)
-                        },
-                        allowSenderAndIncrementOverride = {
-                            RuleStatsTracker.syncVersionIfNeeded(context, db)
-                            val key = AllowedSender.normalize(message.sender)
-                            allowedDao.deleteByNormalizedKey(key)
-                            allowedDao.insert(AllowedSender(sender = message.sender))
-                            ruleStatDao.incrementOverride(message.matchedRule)
-                        },
-                        restoreFullMms = { backupDirPath ->
-                            ShizukuHelper.restoreFullMmsToInbox(
-                                context = context,
-                                sender = message.sender,
-                                timestamp = message.timestamp,
-                                backupDirPath = backupDirPath,
+            if (message.id !in restoringMessageIds) {
+                restoringMessageIds = restoringMessageIds + message.id
+                coroutineScope.launch {
+                    val outcome = try {
+                        withContext(Dispatchers.IO) {
+                            MessageRestoreCoordinator.allowAndRestore(
+                                message = message,
+                                isSmsPresentInTelephony = {
+                                    isSmsPresentInTelephony(context, message.sender, message.body)
+                                },
+                                allowSenderAndIncrementOverride = {
+                                    RuleStatsTracker.syncVersionIfNeeded(context, db)
+                                    val key = AllowedSender.normalize(message.sender)
+                                    allowedDao.deleteByNormalizedKey(key)
+                                    allowedDao.insert(AllowedSender(sender = message.sender))
+                                    ruleStatDao.incrementOverride(message.matchedRule)
+                                },
+                                restoreFullMms = { backupDirPath ->
+                                    ShizukuHelper.restoreFullMmsToInbox(
+                                        context = context,
+                                        sender = message.sender,
+                                        timestamp = message.timestamp,
+                                        backupDirPath = backupDirPath,
+                                    )
+                                },
+                                restoreMms = { mediaFile, mimeType ->
+                                    ShizukuHelper.restoreMmsToInbox(
+                                        context = context,
+                                        sender = message.sender,
+                                        body = message.body,
+                                        timestamp = message.timestamp,
+                                        mediaFile = mediaFile,
+                                        mediaMimeType = mimeType,
+                                    )
+                                },
+                                restoreSms = {
+                                    ShizukuHelper.restoreSmsToInbox(
+                                        sender = message.sender,
+                                        body = message.body,
+                                        timestamp = message.timestamp,
+                                        context = context,
+                                    )
+                                },
+                                markAllowedAndRestored = { allowed, restored ->
+                                    messageDao.updateAllowAndRestoreState(
+                                        id = message.id,
+                                        allowed = allowed,
+                                        restored = restored,
+                                    )
+                                },
                             )
-                        },
-                        restoreMms = { mediaFile, mimeType ->
-                            ShizukuHelper.restoreMmsToInbox(
-                                context = context,
-                                sender = message.sender,
-                                body = message.body,
-                                timestamp = message.timestamp,
-                                mediaFile = mediaFile,
-                                mediaMimeType = mimeType,
-                            )
-                        },
-                        restoreSms = {
-                            ShizukuHelper.restoreSmsToInbox(
-                                sender = message.sender,
-                                body = message.body,
-                                timestamp = message.timestamp,
-                                context = context,
-                            )
-                        },
-                        markAllowedAndRestored = { allowed, restored ->
-                            messageDao.updateAllowAndRestoreState(
-                                id = message.id,
-                                allowed = allowed,
-                                restored = restored,
-                            )
-                        },
-                    )
+                        }
+                    } finally {
+                        restoringMessageIds = restoringMessageIds - message.id
+                    }
+                    val note = when {
+                        outcome.restored ->
+                            "Allowed ${message.sender} & restored to Messages — verify there, then tap Clear"
+                        outcome.needsRestore ->
+                            "Allowed ${message.sender}, but restore to Messages failed — kept in Review"
+                        else ->
+                            "Allowed ${message.sender} — kept in Review until you tap Clear"
+                    }
+                    snackbarHostState.showSnackbar(note)
                 }
-                val note = when {
-                    outcome.restored ->
-                        "Allowed ${message.sender} & restored to Messages — verify there, then tap Clear"
-                    outcome.needsRestore ->
-                        "Allowed ${message.sender}, but restore to Messages failed — kept in Review"
-                    else ->
-                        "Allowed ${message.sender} — kept in Review until you tap Clear"
-                }
-                snackbarHostState.showSnackbar(note)
             }
         },
         onDeleteMessage = { message ->

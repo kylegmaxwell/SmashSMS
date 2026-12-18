@@ -2,6 +2,7 @@ package com.smashsms.shizuku
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -9,6 +10,8 @@ import android.provider.Telephony
 import android.telephony.SubscriptionManager
 import android.util.Log
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
+import com.smashsms.data.AllowedSender
 import com.smashsms.data.MmsMediaBackup
 import com.smashsms.service.NotificationGatekeeper
 import rikka.shizuku.Shizuku
@@ -20,7 +23,6 @@ import java.util.UUID
 
 object ShizukuHelper {
     private const val TAG = "ShizukuHelper"
-    private const val SHELL_PACKAGE = "com.android.shell"
     private const val MMS_BOX_INBOX = 1
     private const val MMS_BOX_DRAFTS = 3
     private const val MMS_TYPE_RETRIEVE_CONF = 132
@@ -28,50 +30,72 @@ object ShizukuHelper {
     private const val MMS_ADDR_TYPE_FROM = 137
     private const val MMS_CHARSET_UTF8 = 106
     private const val MMS_CONTENT_TYPE_MULTIPART_RELATED = "application/vnd.wap.multipart.related"
-    private val ROW_ID_REGEX = Regex("""_id=(\d+)""")
-    private val INSERTED_ROW_ID_REGEX =
-        Regex("""content://(?:sms|mms)/(?:[a-z]+/)?(\d+)""", RegexOption.IGNORE_CASE)
+    private const val DUPLICATE_SMS_SCAN_LIMIT = 200
+    private const val DUPLICATE_TIME_SLOP_MS = 60_000L
+    private const val DUPLICATE_MMS_TIME_SLOP_SEC = 5L
 
-    internal data class ShizukuCommandResult(
-        val success: Boolean,
-        val stdout: String = "",
-        val stderr: String = "",
+    internal data class InsertResult(
+        val succeeded: Boolean,
+        val rowId: Long? = null,
     )
 
-    internal interface SmsRestoreBridge {
-        fun hasPermission(): Boolean
-        fun ensureWriteSmsAppOp(): Boolean
-        fun runCommand(
-            cmd: Array<String>,
-            actionLabel: String,
-        ): ShizukuCommandResult
+    internal data class SmsInsertSpec(
+        val address: String,
+        val body: String,
+        val dateMs: Long,
+        val dateSentMs: Long,
+        val threadId: Long? = null,
+        val subId: Int? = null,
+    )
 
+    internal data class MmsDraftSpec(
+        val threadId: Long?,
+        val messageId: String,
+        val timestampSec: Long,
+        val dateSentSec: Long,
+        val messageSize: Int,
+        val subId: Int? = null,
+        val textOnly: Boolean = false,
+    )
+
+    internal data class MmsAddrSpec(
+        val address: String,
+        val type: Int = MMS_ADDR_TYPE_FROM,
+        val charset: Int = MMS_CHARSET_UTF8,
+    )
+
+    internal data class MmsPartSpec(
+        val seq: Int,
+        val contentType: String,
+        val charset: Int = 0,
+        val name: String,
+        val contentId: String,
+        val contentLocation: String,
+        val text: String? = null,
+    )
+
+    internal interface DirectTelephonyBridge {
+        fun hasPermission(): Boolean
+        fun ensureAppWriteSmsAppOp(): Boolean
         fun defaultSmsSubId(): Int?
-        fun isSmsInInbox(
-            smsId: Long?,
-            sender: String,
-            body: String,
-            minTimestampMs: Long,
-        ): Boolean
-    }
-
-    internal interface MmsRestoreBridge {
-        fun hasPermission(): Boolean
-        fun ensureWriteSmsAppOp(): Boolean
-        fun runCommand(
-            cmd: Array<String>,
-            actionLabel: String,
-            stdinBytes: ByteArray? = null,
-        ): ShizukuCommandResult
-
+        fun resolveThreadId(recipients: List<String>): Long?
+        fun hasMatchingSmsInInbox(sender: String, body: String, dateSentMs: Long): Boolean
+        fun insertSms(spec: SmsInsertSpec): InsertResult
+        fun hasMatchingMmsInInbox(sender: String, dateSentSec: Long): Boolean
+        fun insertMmsDraft(spec: MmsDraftSpec): InsertResult
         fun findMmsIdByMessageId(messageId: String): Long?
+        fun insertMmsAddr(mmsId: Long, spec: MmsAddrSpec): Boolean
+        fun insertMmsPart(mmsId: Long, spec: MmsPartSpec): InsertResult
         fun findPartIdByContentId(mmsId: Long, contentId: String): Long?
-        fun defaultSmsSubId(): Int?
-        fun isMmsInInbox(mmsId: Long): Boolean = true
+        fun writeMmsPartBytes(partId: Long, bytes: ByteArray): Boolean
+        fun moveMmsToInbox(mmsId: Long, timestampSec: Long): Boolean
+        fun deleteSmsById(smsId: Long): Boolean
+        fun deleteSmsByAddress(sender: String): Boolean
+        fun deleteMmsById(mmsId: Long): Boolean
     }
 
     @Volatile
-    private var writeSmsAppOpGranted = false
+    private var appWriteSmsAppOpGranted = false
 
     private val newProcessMethod: Method? by lazy {
         try {
@@ -101,40 +125,6 @@ object ShizukuHelper {
         }
     }
 
-    internal fun buildDeleteCommand(sender: String): Array<String> {
-        val escapedSender = sender.replace("'", "''")
-        return arrayOf(
-            "content",
-            "delete",
-            "--uri",
-            "content://sms",
-            "--where",
-            "address='$escapedSender'",
-        )
-    }
-
-    internal fun buildDeleteByIdCommand(smsId: Long): Array<String> {
-        return arrayOf(
-            "content",
-            "delete",
-            "--uri",
-            "content://sms",
-            "--where",
-            "_id=$smsId",
-        )
-    }
-
-    internal fun buildDeleteMmsByIdCommand(mmsId: Long): Array<String> {
-        return arrayOf(
-            "content",
-            "delete",
-            "--uri",
-            "content://mms",
-            "--where",
-            "_id=$mmsId",
-        )
-    }
-
     internal fun resolveRestoreTimestampMs(
         originalTimestampMs: Long,
         nowMs: Long = System.currentTimeMillis(),
@@ -144,49 +134,6 @@ object ShizukuHelper {
         originalTimestampMs: Long,
         nowMs: Long = System.currentTimeMillis(),
     ): Long = (resolveRestoreTimestampMs(originalTimestampMs, nowMs) / 1000L).coerceAtLeast(1L)
-
-    internal fun buildRestoreCommand(
-        sender: String,
-        body: String,
-        timestamp: Long,
-        dateSent: Long = timestamp,
-        subId: Int? = null,
-        threadId: Long? = null,
-    ): Array<String> {
-        val sanitizedBody = body
-            .replace("\r\n", " ")
-            .replace('\n', ' ')
-            .replace('\r', ' ')
-        val args = mutableListOf(
-            "content",
-            "insert",
-            "--uri",
-            "content://sms/inbox",
-            "--bind",
-            "address:s:$sender",
-            "--bind",
-            "body:s:$sanitizedBody",
-            "--bind",
-            "date:l:$timestamp",
-            "--bind",
-            "date_sent:l:$dateSent",
-            "--bind",
-            "read:i:0",
-            "--bind",
-            "seen:i:0",
-            "--bind",
-            "type:i:1",
-        )
-        if (threadId != null && threadId > 0L) {
-            args.add("--bind")
-            args.add("thread_id:l:$threadId")
-        }
-        if (subId != null && subId >= 0) {
-            args.add("--bind")
-            args.add("sub_id:i:$subId")
-        }
-        return args.toTypedArray()
-    }
 
     internal fun buildThreadIdUri(sender: String): String =
         buildThreadIdUri(listOf(sender))
@@ -202,290 +149,83 @@ object ShizukuHelper {
         return "content://mms-sms/threadID?$params"
     }
 
-    internal fun buildThreadIdQueryCommand(sender: String): Array<String> =
-        buildThreadIdQueryCommand(listOf(sender))
-
-    internal fun buildThreadIdQueryCommand(recipients: List<String>): Array<String> {
-        return arrayOf(
-            "content",
-            "query",
-            "--uri",
-            buildThreadIdUri(recipients),
-            "--projection",
-            "_id",
-        )
-    }
-
-    internal fun parseIdFromContentQueryOutput(stdout: String): Long? {
-        return ROW_ID_REGEX.find(stdout)?.groupValues?.getOrNull(1)?.toLongOrNull()
-    }
-
-    internal fun parseInsertedRowId(stdout: String): Long? {
-        return INSERTED_ROW_ID_REGEX.find(stdout)?.groupValues?.getOrNull(1)?.toLongOrNull()
-    }
-
-    internal fun isCommandOutputSuccessful(
-        cmd: Array<String>,
-        exitCode: Int,
-        stdout: String,
-        stderr: String,
-    ): Boolean {
-        if (exitCode != 0) return false
-        val combined = "$stdout\n$stderr"
-        val hasError = combined.contains("[ERROR]", ignoreCase = true) ||
-            combined.contains("Error while accessing provider", ignoreCase = true) ||
-            combined.contains("Permission Denial", ignoreCase = true) ||
-            combined.contains("SecurityException") ||
-            combined.contains("IllegalArgumentException") ||
-            combined.contains("IllegalStateException") ||
-            combined.contains("SQLiteException") ||
-            combined.contains("NullPointerException") ||
-            combined.contains("Unknown URI", ignoreCase = true)
-        if (hasError) return false
-
-        if (cmd.firstOrNull() == "content" && cmd.getOrNull(1) == "insert") {
-            if (stdout.contains("uri=null", ignoreCase = true) ||
-                stdout.contains("Result: null", ignoreCase = true)
-            ) {
-                return false
-            }
-            return stdout.contains("content://", ignoreCase = true)
-        }
-        return true
-    }
-
-    internal fun buildMmsDraftInsertCommand(
-        threadId: Long?,
-        messageId: String,
-        timestampSec: Long,
-        dateSentSec: Long,
-        messageSize: Int,
-        subId: Int? = null,
-        textOnly: Boolean = false,
-    ): Array<String> {
-        val args = mutableListOf(
-            "content",
-            "insert",
-            "--uri",
-            "content://mms/drafts",
-            "--bind",
-            "msg_box:i:$MMS_BOX_DRAFTS",
-            "--bind",
-            "date:l:$timestampSec",
-            "--bind",
-            "date_sent:l:$dateSentSec",
-            "--bind",
-            "read:i:0",
-            "--bind",
-            "seen:i:0",
-            "--bind",
-            "m_type:i:$MMS_TYPE_RETRIEVE_CONF",
-            "--bind",
-            "v:i:$MMS_VERSION_1_2",
-            "--bind",
-            "ct_t:s:$MMS_CONTENT_TYPE_MULTIPART_RELATED",
-            "--bind",
-            "m_id:s:$messageId",
-            "--bind",
-            "m_size:i:$messageSize",
-            "--bind",
-            "text_only:i:${if (textOnly) 1 else 0}",
-        )
-        if (threadId != null && threadId > 0L) {
-            args.add("--bind")
-            args.add("thread_id:l:$threadId")
-        }
-        if (subId != null && subId >= 0) {
-            args.add("--bind")
-            args.add("sub_id:i:$subId")
-        }
-        return args.toTypedArray()
-    }
-
-    internal fun buildMmsIdQueryCommand(messageId: String): Array<String> {
-        val escapedId = messageId.replace("'", "''")
-        return arrayOf(
-            "content",
-            "query",
-            "--uri",
-            "content://mms",
-            "--projection",
-            "_id",
-            "--where",
-            "m_id='$escapedId'",
-        )
-    }
-
-    internal fun buildMmsAddrInsertCommand(
-        mmsId: Long,
-        sender: String,
-        type: Int = MMS_ADDR_TYPE_FROM,
-        charset: Int = MMS_CHARSET_UTF8,
-    ): Array<String> {
-        return arrayOf(
-            "content",
-            "insert",
-            "--uri",
-            "content://mms/$mmsId/addr",
-            "--bind",
-            "address:s:$sender",
-            "--bind",
-            "type:i:$type",
-            "--bind",
-            "charset:i:$charset",
-        )
-    }
-
-    internal fun buildMmsTextPartInsertCommand(
-        mmsId: Long,
-        body: String,
-        seq: Int = 0,
-    ): Array<String> {
-        return arrayOf(
-            "content",
-            "insert",
-            "--uri",
-            "content://mms/$mmsId/part",
-            "--bind",
-            "seq:i:$seq",
-            "--bind",
-            "ct:s:text/plain",
-            "--bind",
-            "chset:i:$MMS_CHARSET_UTF8",
-            "--bind",
-            "name:s:text_0.txt",
-            "--bind",
-            "cid:s:<text_0>",
-            "--bind",
-            "cl:s:text_0.txt",
-            "--bind",
-            "text:s:$body",
-        )
-    }
-
-    internal fun buildMmsImagePartInsertCommand(
-        mmsId: Long,
-        mimeType: String,
-        fileName: String,
-        contentId: String,
-        seq: Int,
-    ): Array<String> {
-        return arrayOf(
-            "content",
-            "insert",
-            "--uri",
-            "content://mms/$mmsId/part",
-            "--bind",
-            "seq:i:$seq",
-            "--bind",
-            "ct:s:$mimeType",
-            "--bind",
-            "name:s:$fileName",
-            "--bind",
-            "cid:s:<$contentId>",
-            "--bind",
-            "cl:s:$fileName",
-        )
-    }
-
-    internal fun buildMmsGenericPartInsertCommand(
-        mmsId: Long,
-        part: MmsMediaBackup.BackedUpPart,
-        contentIdToken: String,
-    ): Array<String> {
-        val args = mutableListOf(
-            "content",
-            "insert",
-            "--uri",
-            "content://mms/$mmsId/part",
-            "--bind",
-            "seq:i:${part.seq}",
-            "--bind",
-            "ct:s:${part.contentType}",
-        )
-        if (part.charset > 0) {
-            args.add("--bind")
-            args.add("chset:i:${part.charset}")
-        }
-        val name = part.name.ifBlank {
-            part.fileName ?: "part_${part.seq}.${MmsMediaBackup.extensionForMimeType(part.contentType)}"
-        }
-        args.add("--bind")
-        args.add("name:s:$name")
-        val cid = if (part.fileName != null) "<$contentIdToken>" else part.contentId.ifBlank { "<$contentIdToken>" }
-        args.add("--bind")
-        args.add("cid:s:$cid")
-        val cl = part.contentLocation.ifBlank { name }
-        args.add("--bind")
-        args.add("cl:s:$cl")
-        if (part.fileName == null && part.text != null) {
-            args.add("--bind")
-            args.add("text:s:${part.text}")
-        }
-        return args.toTypedArray()
-    }
-
-    internal fun buildMmsPartIdQueryCommand(
-        mmsId: Long,
-        contentId: String,
-    ): Array<String> {
-        val escapedCid = contentId.replace("'", "''")
-        return arrayOf(
-            "content",
-            "query",
-            "--uri",
-            "content://mms/part",
-            "--projection",
-            "_id",
-            "--where",
-            "mid=$mmsId AND cid='<$escapedCid>'",
-        )
-    }
-
-    internal fun buildMmsPartWriteCommand(partId: Long): Array<String> {
-        return arrayOf(
-            "content",
-            "write",
-            "--uri",
-            "content://mms/part/$partId",
-        )
-    }
-
-    internal fun buildMmsMoveToInboxCommand(
-        mmsId: Long,
-        timestampSec: Long,
-    ): Array<String> {
-        return arrayOf(
-            "content",
-            "update",
-            "--uri",
-            "content://mms/$mmsId",
-            "--bind",
-            "msg_box:i:$MMS_BOX_INBOX",
-            "--bind",
-            "date:l:$timestampSec",
-            "--bind",
-            "read:i:0",
-            "--bind",
-            "seen:i:0",
-        )
-    }
-
     internal fun hasRestorableTextBody(body: String): Boolean {
         val trimmed = body.trim()
         return trimmed.isNotEmpty() && trimmed != NotificationGatekeeper.IMAGE_ATTACHMENT_PLACEHOLDER
     }
 
-    private fun ensureWriteSmsAppOp(): Boolean {
-        if (writeSmsAppOpGranted) return true
-        val ok = runShizukuCommand(
-            arrayOf("appops", "set", SHELL_PACKAGE, "WRITE_SMS", "allow"),
-            actionLabel = "appops WRITE_SMS allow",
-        ).success
+    internal fun normalizeBodyForMatch(body: String): String =
+        body.replace("\r\n", "\n")
+            .replace('\r', '\n')
+            .replace('\n', ' ')
+            .replace(Regex("\\s+"), " ")
+            .trim()
+
+    internal fun sendersMatch(a: String, b: String): Boolean {
+        val keyA = AllowedSender.normalize(a)
+        val keyB = AllowedSender.normalize(b)
+        return if (keyA.isNotEmpty() && keyB.isNotEmpty()) {
+            keyA == keyB
+        } else {
+            a.trim().equals(b.trim(), ignoreCase = true)
+        }
+    }
+
+    private fun logInfo(message: String) {
+        try {
+            Log.i(TAG, message)
+        } catch (_: RuntimeException) {
+        }
+    }
+
+    private fun logWarn(message: String, throwable: Throwable? = null) {
+        try {
+            if (throwable != null) {
+                Log.w(TAG, message, throwable)
+            } else {
+                Log.w(TAG, message)
+            }
+        } catch (_: RuntimeException) {
+        }
+    }
+
+    private fun ensureAppWriteSmsAppOp(packageName: String): Boolean {
+        if (appWriteSmsAppOpGranted) return true
+        val ok = grantWriteSmsAppOp(packageName)
         if (ok) {
-            writeSmsAppOpGranted = true
+            appWriteSmsAppOpGranted = true
         }
         return ok
+    }
+
+    private fun grantWriteSmsAppOp(packageName: String): Boolean {
+        val method = newProcessMethod ?: return false
+        var process: ShizukuRemoteProcess? = null
+        return try {
+            val cmd = arrayOf("appops", "set", packageName, "WRITE_SMS", "allow")
+            process = method.invoke(null, cmd, null, null) as ShizukuRemoteProcess
+            val stdout = process.inputStream.bufferedReader().use { it.readText() }
+            val stderr = process.errorStream.bufferedReader().use { it.readText() }
+            val exitCode = process.waitFor()
+            val combined = "$stdout\n$stderr"
+            val ok = exitCode == 0 &&
+                !combined.contains("Error", ignoreCase = true) &&
+                !combined.contains("Exception")
+            if (ok) {
+                Log.i(TAG, "Granted WRITE_SMS app-op to $packageName")
+            } else {
+                Log.w(TAG, "Failed granting WRITE_SMS app-op to $packageName (exit=$exitCode): stdout=$stdout stderr=$stderr")
+            }
+            ok
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed executing appops WRITE_SMS for $packageName", e)
+            false
+        } finally {
+            try {
+                process?.destroy()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun resolveDefaultSmsSubId(): Int? {
@@ -512,64 +252,81 @@ object ShizukuHelper {
     }
 
     /**
-     * Executes `content delete --uri content://sms --where "address='<ESCAPED_SENDER>'"`
-     * via Shizuku.newProcess().
+     * Deletes SMS messages matching [sender] via `ContentResolver.delete` after granting
+     * `WRITE_SMS` app-op to SmashSMS via Shizuku.
      */
-    fun deleteSmsByAddress(sender: String): Boolean {
-        if (!hasPermission()) {
-            Log.w(TAG, "Shizuku unavailable or permission denied; skipping telephony delete")
+    fun deleteSmsByAddress(sender: String, context: Context): Boolean {
+        val bridge = AndroidDirectTelephonyBridge(context.applicationContext)
+        return deleteSmsByAddressDirect(sender, bridge)
+    }
+
+    internal fun deleteSmsByAddressDirect(
+        sender: String,
+        bridge: DirectTelephonyBridge,
+    ): Boolean {
+        if (!bridge.hasPermission()) {
+            logWarn("Shizuku unavailable or permission denied; skipping SMS delete")
             return false
         }
-        ensureWriteSmsAppOp()
-        return runShizukuCommand(
-            cmd = buildDeleteCommand(sender),
-            actionLabel = "Deleted SMS for $sender",
-        ).success
+        if (!bridge.ensureAppWriteSmsAppOp()) return false
+        return bridge.deleteSmsByAddress(sender)
     }
 
     /**
-     * Executes `content delete --uri content://sms --where "_id=<ID>"` via Shizuku.newProcess().
+     * Deletes an SMS by `_id` via `ContentResolver.delete` after granting `WRITE_SMS` app-op
+     * to SmashSMS via Shizuku.
      */
-    fun deleteSmsById(smsId: Long): Boolean {
-        if (!hasPermission()) {
-            Log.w(TAG, "Shizuku unavailable or permission denied; skipping telephony delete")
+    fun deleteSmsById(smsId: Long, context: Context): Boolean {
+        val bridge = AndroidDirectTelephonyBridge(context.applicationContext)
+        return deleteSmsByIdDirect(smsId, bridge)
+    }
+
+    internal fun deleteSmsByIdDirect(
+        smsId: Long,
+        bridge: DirectTelephonyBridge,
+    ): Boolean {
+        if (!bridge.hasPermission()) {
+            logWarn("Shizuku unavailable or permission denied; skipping SMS delete")
             return false
         }
-        ensureWriteSmsAppOp()
-        return runShizukuCommand(
-            cmd = buildDeleteByIdCommand(smsId),
-            actionLabel = "Deleted SMS id=$smsId",
-        ).success
+        if (!bridge.ensureAppWriteSmsAppOp()) return false
+        return bridge.deleteSmsById(smsId)
     }
 
     /**
-     * Executes `content delete --uri content://mms --where "_id=<ID>"` via Shizuku.newProcess().
+     * Deletes an MMS by `_id` via `ContentResolver.delete` after granting `WRITE_SMS` app-op
+     * to SmashSMS via Shizuku.
      */
-    fun deleteMmsById(mmsId: Long): Boolean {
-        if (!hasPermission()) {
-            Log.w(TAG, "Shizuku unavailable or permission denied; skipping MMS telephony delete")
+    fun deleteMmsById(mmsId: Long, context: Context): Boolean {
+        val bridge = AndroidDirectTelephonyBridge(context.applicationContext)
+        return deleteMmsByIdDirect(mmsId, bridge)
+    }
+
+    internal fun deleteMmsByIdDirect(
+        mmsId: Long,
+        bridge: DirectTelephonyBridge,
+    ): Boolean {
+        if (!bridge.hasPermission()) {
+            logWarn("Shizuku unavailable or permission denied; skipping MMS delete")
             return false
         }
-        ensureWriteSmsAppOp()
-        return runShizukuCommand(
-            cmd = buildDeleteMmsByIdCommand(mmsId),
-            actionLabel = "Deleted MMS id=$mmsId",
-        ).success
+        if (!bridge.ensureAppWriteSmsAppOp()) return false
+        return bridge.deleteMmsById(mmsId)
     }
 
     /**
-     * Restores a previously deleted SMS into `content://sms/inbox` via Shizuku so it reappears
-     * in Google Messages (where the user can add the sender to Contacts).
+     * Restores a previously deleted SMS into `content://sms/inbox` via `ContentResolver.insert`
+     * with real `ContentValues` (preserving colons, newlines, quotes, and URLs).
      */
     fun restoreSmsToInbox(
         sender: String,
         body: String,
         timestamp: Long,
         nowMs: Long = System.currentTimeMillis(),
-        context: Context? = null,
+        context: Context,
     ): Boolean {
-        val bridge = AndroidSmsRestoreBridge(context?.applicationContext)
-        return restoreSmsWithBridge(
+        val bridge = AndroidDirectTelephonyBridge(context.applicationContext)
+        return restoreSmsDirect(
             sender = sender,
             body = body,
             timestampMs = timestamp,
@@ -578,92 +335,72 @@ object ShizukuHelper {
         )
     }
 
-    internal fun restoreSmsWithBridge(
+    internal fun restoreSmsDirect(
         sender: String,
         body: String,
         timestampMs: Long,
-        bridge: SmsRestoreBridge,
+        bridge: DirectTelephonyBridge,
         nowMs: Long = System.currentTimeMillis(),
     ): Boolean {
         if (!bridge.hasPermission()) {
-            Log.w(TAG, "Shizuku unavailable or permission denied; skipping telephony restore")
+            logWarn("Shizuku unavailable or permission denied; skipping SMS restore")
             return false
         }
-        bridge.ensureWriteSmsAppOp()
-
-        val threadResult = bridge.runCommand(
-            cmd = buildThreadIdQueryCommand(sender),
-            actionLabel = "Resolved SMS thread for $sender",
-        )
-        val threadId = if (threadResult.success) {
-            parseIdFromContentQueryOutput(threadResult.stdout)
-        } else {
-            null
+        if (!bridge.ensureAppWriteSmsAppOp()) {
+            logWarn("Failed granting WRITE_SMS app-op for SMS restore")
+            return false
         }
 
+        if (bridge.hasMatchingSmsInInbox(sender = sender, body = body, dateSentMs = timestampMs)) {
+            logInfo("Matching SMS from $sender already exists in inbox; skipping duplicate insert")
+            return true
+        }
+
+        val threadId = bridge.resolveThreadId(listOf(sender))
         val restoreTimestampMs = resolveRestoreTimestampMs(timestampMs, nowMs)
         val subId = bridge.defaultSmsSubId()
-        val sanitizedBody = body
-            .replace("\r\n", " ")
-            .replace('\n', ' ')
-            .replace('\r', ' ')
 
-        var insertResult = bridge.runCommand(
-            cmd = buildRestoreCommand(
-                sender = sender,
+        var result = bridge.insertSms(
+            SmsInsertSpec(
+                address = sender,
                 body = body,
-                timestamp = restoreTimestampMs,
-                dateSent = timestampMs,
-                subId = subId,
+                dateMs = restoreTimestampMs,
+                dateSentMs = timestampMs,
                 threadId = threadId,
+                subId = subId,
             ),
-            actionLabel = "Restored SMS from $sender",
         )
-
-        if (!insertResult.success && subId != null && subId >= 0) {
-            insertResult = bridge.runCommand(
-                cmd = buildRestoreCommand(
-                    sender = sender,
+        if (!isValidInsert(result) && subId != null && subId >= 0) {
+            result = bridge.insertSms(
+                SmsInsertSpec(
+                    address = sender,
                     body = body,
-                    timestamp = restoreTimestampMs,
-                    dateSent = timestampMs,
-                    subId = null,
+                    dateMs = restoreTimestampMs,
+                    dateSentMs = timestampMs,
                     threadId = threadId,
-                ),
-                actionLabel = "Retried SMS restore without sub_id for $sender",
-            )
-        }
-
-        if (!insertResult.success && threadId != null && threadId > 0L) {
-            insertResult = bridge.runCommand(
-                cmd = buildRestoreCommand(
-                    sender = sender,
-                    body = body,
-                    timestamp = restoreTimestampMs,
-                    dateSent = timestampMs,
                     subId = null,
-                    threadId = null,
                 ),
-                actionLabel = "Retried SMS restore without thread_id for $sender",
+            )
+        }
+        if (!isValidInsert(result) && threadId != null && threadId > 0L) {
+            result = bridge.insertSms(
+                SmsInsertSpec(
+                    address = sender,
+                    body = body,
+                    dateMs = restoreTimestampMs,
+                    dateSentMs = timestampMs,
+                    threadId = null,
+                    subId = null,
+                ),
             )
         }
 
-        if (!insertResult.success) {
-            return false
-        }
-
-        val insertedId = parseInsertedRowId(insertResult.stdout)
-        return bridge.isSmsInInbox(
-            smsId = insertedId,
-            sender = sender,
-            body = sanitizedBody,
-            minTimestampMs = restoreTimestampMs - 5_000L,
-        )
+        return isValidInsert(result)
     }
 
     /**
      * Restores a previously deleted full MMS backup (all addresses, text/SMIL parts, and binary
-     * attachments) into `content://mms/inbox` via Shizuku.
+     * attachments) into `content://mms/inbox` via `ContentResolver`.
      */
     fun restoreFullMmsToInbox(
         context: Context,
@@ -700,8 +437,8 @@ object ShizukuHelper {
 
         val appContext = context.applicationContext
         val selfNumbers = resolveSelfPhoneNumbers(appContext)
-        val bridge = AndroidMmsRestoreBridge(appContext)
-        return restoreFullMmsWithBridge(
+        val bridge = AndroidDirectTelephonyBridge(appContext)
+        return restoreFullMmsDirect(
             sender = sender,
             timestampMs = timestamp,
             manifest = manifest,
@@ -714,7 +451,7 @@ object ShizukuHelper {
 
     /**
      * Restores a previously deleted MMS (including its backed-up image part) into
-     * `content://mms/inbox` via Shizuku so it reappears with its image in Google Messages.
+     * `content://mms/inbox` via `ContentResolver`.
      */
     fun restoreMmsToInbox(
         context: Context,
@@ -740,8 +477,8 @@ object ShizukuHelper {
             return false
         }
 
-        val bridge = AndroidMmsRestoreBridge(context.applicationContext)
-        return restoreMmsWithBridge(
+        val bridge = AndroidDirectTelephonyBridge(context.applicationContext)
+        return restoreMmsDirect(
             sender = sender,
             body = body,
             timestampMs = timestamp,
@@ -752,22 +489,31 @@ object ShizukuHelper {
         )
     }
 
-    internal fun restoreFullMmsWithBridge(
+    internal fun restoreFullMmsDirect(
         sender: String,
         timestampMs: Long,
         manifest: MmsMediaBackup.MmsBackupManifest,
         partBytesByFileName: Map<String, ByteArray>,
         selfNumbers: Set<String> = emptySet(),
-        bridge: MmsRestoreBridge,
+        bridge: DirectTelephonyBridge,
         nowMs: Long = System.currentTimeMillis(),
         messageId: String = "smashsms-restore-${UUID.randomUUID()}",
     ): Boolean {
         if (manifest.parts.isEmpty()) return false
         if (!bridge.hasPermission()) {
-            Log.w(TAG, "Shizuku unavailable or permission denied; skipping full MMS restore")
+            logWarn("Shizuku unavailable or permission denied; skipping full MMS restore")
             return false
         }
-        bridge.ensureWriteSmsAppOp()
+        if (!bridge.ensureAppWriteSmsAppOp()) {
+            logWarn("Failed granting WRITE_SMS app-op for full MMS restore")
+            return false
+        }
+
+        val dateSentSec = (timestampMs / 1000L).coerceAtLeast(1L)
+        if (bridge.hasMatchingMmsInInbox(sender = sender, dateSentSec = dateSentSec)) {
+            logInfo("Matching MMS from $sender already exists in inbox; skipping duplicate insert")
+            return true
+        }
 
         val threadRecipients = MmsMediaBackup.resolveThreadRecipients(
             sender = sender,
@@ -775,26 +521,15 @@ object ShizukuHelper {
             selfNumbers = selfNumbers,
         )
         var threadId = if (threadRecipients.isNotEmpty()) {
-            val threadResult = bridge.runCommand(
-                cmd = buildThreadIdQueryCommand(threadRecipients),
-                actionLabel = "Resolved MMS thread for $sender",
-            )
-            if (threadResult.success) parseIdFromContentQueryOutput(threadResult.stdout) else null
+            bridge.resolveThreadId(threadRecipients)
         } else {
             null
         }
         if (threadId == null && sender.isNotBlank()) {
-            val fallbackThreadResult = bridge.runCommand(
-                cmd = buildThreadIdQueryCommand(sender),
-                actionLabel = "Resolved fallback MMS thread for $sender",
-            )
-            if (fallbackThreadResult.success) {
-                threadId = parseIdFromContentQueryOutput(fallbackThreadResult.stdout)
-            }
+            threadId = bridge.resolveThreadId(listOf(sender))
         }
 
         val restoreTimestampSec = resolveRestoreTimestampSec(timestampMs, nowMs)
-        val dateSentSec = (timestampMs / 1000L).coerceAtLeast(1L)
         val totalSize = manifest.parts.sumOf { part ->
             val fileName = part.fileName
             if (fileName != null) {
@@ -806,32 +541,42 @@ object ShizukuHelper {
         val textOnly = manifest.parts.none { part ->
             part.fileName != null || !part.contentType.equals("text/plain", ignoreCase = true)
         }
+        val subId = bridge.defaultSmsSubId()
 
-        val draftInsert = bridge.runCommand(
-            cmd = buildMmsDraftInsertCommand(
+        var draftInsert = bridge.insertMmsDraft(
+            MmsDraftSpec(
                 threadId = threadId,
                 messageId = messageId,
                 timestampSec = restoreTimestampSec,
                 dateSentSec = dateSentSec,
                 messageSize = totalSize,
-                subId = bridge.defaultSmsSubId(),
+                subId = subId,
                 textOnly = textOnly,
             ),
-            actionLabel = "Inserted MMS draft for $sender",
         )
-        if (!draftInsert.success) return false
+        if (!isValidInsert(draftInsert) && subId != null && subId >= 0) {
+            draftInsert = bridge.insertMmsDraft(
+                MmsDraftSpec(
+                    threadId = threadId,
+                    messageId = messageId,
+                    timestampSec = restoreTimestampSec,
+                    dateSentSec = dateSentSec,
+                    messageSize = totalSize,
+                    subId = null,
+                    textOnly = textOnly,
+                ),
+            )
+        }
+        if (!draftInsert.succeeded) return false
 
-        val mmsId = parseInsertedRowId(draftInsert.stdout) ?: bridge.findMmsIdByMessageId(messageId)
-        if (mmsId == null) {
-            Log.w(TAG, "Could not resolve inserted MMS id for $messageId")
+        val mmsId = draftInsert.rowId?.takeIf { it > 0L } ?: bridge.findMmsIdByMessageId(messageId)
+        if (mmsId == null || mmsId <= 0L) {
+            logWarn("Could not resolve inserted MMS id for $messageId")
             return false
         }
 
         fun rollback(): Boolean {
-            bridge.runCommand(
-                cmd = buildDeleteMmsByIdCommand(mmsId),
-                actionLabel = "Rolled back incomplete MMS id=$mmsId",
-            )
+            bridge.deleteMmsById(mmsId)
             return false
         }
 
@@ -839,398 +584,577 @@ object ShizukuHelper {
             listOf(MmsMediaBackup.BackedUpAddress(address = sender, type = MMS_ADDR_TYPE_FROM))
         }
         for (addr in addressesToInsert) {
-            val addrInsert = bridge.runCommand(
-                cmd = buildMmsAddrInsertCommand(
-                    mmsId = mmsId,
-                    sender = addr.address,
+            val addrInserted = bridge.insertMmsAddr(
+                mmsId = mmsId,
+                spec = MmsAddrSpec(
+                    address = addr.address,
                     type = addr.type,
                     charset = addr.charset,
                 ),
-                actionLabel = "Inserted MMS addr type=${addr.type} for id=$mmsId",
             )
-            if (!addrInsert.success) return rollback()
+            if (!addrInserted) return rollback()
         }
 
         manifest.parts.forEachIndexed { index, part ->
             val contentIdToken = "smashsms_part_$index"
-            val partInsert = bridge.runCommand(
-                cmd = buildMmsGenericPartInsertCommand(
-                    mmsId = mmsId,
-                    part = part,
-                    contentIdToken = contentIdToken,
+            val name = part.name.ifBlank {
+                part.fileName ?: "part_${part.seq}.${MmsMediaBackup.extensionForMimeType(part.contentType)}"
+            }
+            val cid = if (part.fileName != null) {
+                "<$contentIdToken>"
+            } else {
+                part.contentId.ifBlank { "<$contentIdToken>" }
+            }
+            val cl = part.contentLocation.ifBlank { name }
+            val partInsert = bridge.insertMmsPart(
+                mmsId = mmsId,
+                spec = MmsPartSpec(
+                    seq = part.seq,
+                    contentType = part.contentType,
+                    charset = part.charset,
+                    name = name,
+                    contentId = cid,
+                    contentLocation = cl,
+                    text = if (part.fileName == null) part.text else null,
                 ),
-                actionLabel = "Inserted MMS part seq=${part.seq} (${part.contentType}) for id=$mmsId",
             )
-            if (!partInsert.success) return rollback()
+            if (!partInsert.succeeded) return rollback()
 
             val fileName = part.fileName
             if (fileName != null) {
                 val bytes = partBytesByFileName[fileName] ?: return rollback()
-                val partId = parseInsertedRowId(partInsert.stdout)
+                val partId = partInsert.rowId?.takeIf { it > 0L }
                     ?: bridge.findPartIdByContentId(mmsId = mmsId, contentId = contentIdToken)
                     ?: return rollback()
-                val writeResult = bridge.runCommand(
-                    cmd = buildMmsPartWriteCommand(partId),
-                    actionLabel = "Wrote MMS part bytes for partId=$partId",
-                    stdinBytes = bytes,
-                )
-                if (!writeResult.success) return rollback()
+                if (!bridge.writeMmsPartBytes(partId, bytes)) return rollback()
             }
         }
 
-        val moveToInbox = bridge.runCommand(
-            cmd = buildMmsMoveToInboxCommand(mmsId = mmsId, timestampSec = restoreTimestampSec),
-            actionLabel = "Moved MMS id=$mmsId to inbox",
-        )
-        if (!moveToInbox.success || !bridge.isMmsInInbox(mmsId)) return rollback()
+        if (!bridge.moveMmsToInbox(mmsId = mmsId, timestampSec = restoreTimestampSec)) {
+            return rollback()
+        }
 
         return true
     }
 
-    internal fun restoreMmsWithBridge(
+    internal fun restoreMmsDirect(
         sender: String,
         body: String,
         timestampMs: Long,
         imageBytes: ByteArray,
         mediaMimeType: String,
-        bridge: MmsRestoreBridge,
+        bridge: DirectTelephonyBridge,
         nowMs: Long = System.currentTimeMillis(),
         messageId: String = "smashsms-restore-${UUID.randomUUID()}",
         contentId: String = "smashsms_img_0",
     ): Boolean {
         if (imageBytes.isEmpty()) return false
         if (!bridge.hasPermission()) {
-            Log.w(TAG, "Shizuku unavailable or permission denied; skipping MMS restore")
+            logWarn("Shizuku unavailable or permission denied; skipping MMS restore")
             return false
         }
-        bridge.ensureWriteSmsAppOp()
-
-        val threadResult = bridge.runCommand(
-            cmd = buildThreadIdQueryCommand(sender),
-            actionLabel = "Resolved MMS thread for $sender",
-        )
-        val threadId = if (threadResult.success) {
-            parseIdFromContentQueryOutput(threadResult.stdout)
-        } else {
-            null
+        if (!bridge.ensureAppWriteSmsAppOp()) {
+            logWarn("Failed granting WRITE_SMS app-op for MMS restore")
+            return false
         }
 
-        val restoreTimestampSec = resolveRestoreTimestampSec(timestampMs, nowMs)
         val dateSentSec = (timestampMs / 1000L).coerceAtLeast(1L)
+        if (bridge.hasMatchingMmsInInbox(sender = sender, dateSentSec = dateSentSec)) {
+            logInfo("Matching MMS from $sender already exists in inbox; skipping duplicate insert")
+            return true
+        }
+
+        val threadId = bridge.resolveThreadId(listOf(sender))
+        val restoreTimestampSec = resolveRestoreTimestampSec(timestampMs, nowMs)
         val hasText = hasRestorableTextBody(body)
         val textSize = if (hasText) body.toByteArray(Charsets.UTF_8).size else 0
         val messageSize = imageBytes.size + textSize
+        val subId = bridge.defaultSmsSubId()
 
-        val draftInsert = bridge.runCommand(
-            cmd = buildMmsDraftInsertCommand(
+        var draftInsert = bridge.insertMmsDraft(
+            MmsDraftSpec(
                 threadId = threadId,
                 messageId = messageId,
                 timestampSec = restoreTimestampSec,
                 dateSentSec = dateSentSec,
                 messageSize = messageSize,
-                subId = bridge.defaultSmsSubId(),
+                subId = subId,
+                textOnly = false,
             ),
-            actionLabel = "Inserted MMS draft for $sender",
         )
-        if (!draftInsert.success) return false
+        if (!isValidInsert(draftInsert) && subId != null && subId >= 0) {
+            draftInsert = bridge.insertMmsDraft(
+                MmsDraftSpec(
+                    threadId = threadId,
+                    messageId = messageId,
+                    timestampSec = restoreTimestampSec,
+                    dateSentSec = dateSentSec,
+                    messageSize = messageSize,
+                    subId = null,
+                    textOnly = false,
+                ),
+            )
+        }
+        if (!draftInsert.succeeded) return false
 
-        val mmsId = bridge.findMmsIdByMessageId(messageId)
-        if (mmsId == null) {
-            Log.w(TAG, "Could not resolve inserted MMS id for $messageId")
+        val mmsId = draftInsert.rowId?.takeIf { it > 0L } ?: bridge.findMmsIdByMessageId(messageId)
+        if (mmsId == null || mmsId <= 0L) {
+            logWarn("Could not resolve inserted MMS id for $messageId")
             return false
         }
 
         fun rollback(): Boolean {
-            bridge.runCommand(
-                cmd = buildDeleteMmsByIdCommand(mmsId),
-                actionLabel = "Rolled back incomplete MMS id=$mmsId",
-            )
+            bridge.deleteMmsById(mmsId)
             return false
         }
 
-        val addrInsert = bridge.runCommand(
-            cmd = buildMmsAddrInsertCommand(mmsId = mmsId, sender = sender),
-            actionLabel = "Inserted MMS sender address for id=$mmsId",
-        )
-        if (!addrInsert.success) return rollback()
+        if (!bridge.insertMmsAddr(mmsId = mmsId, spec = MmsAddrSpec(address = sender))) {
+            return rollback()
+        }
 
         var seq = 0
         if (hasText) {
-            val textInsert = bridge.runCommand(
-                cmd = buildMmsTextPartInsertCommand(mmsId = mmsId, body = body, seq = seq),
-                actionLabel = "Inserted MMS text part for id=$mmsId",
+            val textInsert = bridge.insertMmsPart(
+                mmsId = mmsId,
+                spec = MmsPartSpec(
+                    seq = seq,
+                    contentType = "text/plain",
+                    charset = MMS_CHARSET_UTF8,
+                    name = "text_0.txt",
+                    contentId = "<text_0>",
+                    contentLocation = "text_0.txt",
+                    text = body,
+                ),
             )
-            if (!textInsert.success) return rollback()
+            if (!textInsert.succeeded) return rollback()
             seq++
         }
 
         val ext = MmsMediaBackup.extensionForMimeType(mediaMimeType)
         val fileName = "image.$ext"
-        val imagePartInsert = bridge.runCommand(
-            cmd = buildMmsImagePartInsertCommand(
-                mmsId = mmsId,
-                mimeType = mediaMimeType,
-                fileName = fileName,
-                contentId = contentId,
+        val imagePartInsert = bridge.insertMmsPart(
+            mmsId = mmsId,
+            spec = MmsPartSpec(
                 seq = seq,
+                contentType = mediaMimeType,
+                charset = 0,
+                name = fileName,
+                contentId = "<$contentId>",
+                contentLocation = fileName,
+                text = null,
             ),
-            actionLabel = "Inserted MMS image part for id=$mmsId",
         )
-        if (!imagePartInsert.success) return rollback()
+        if (!imagePartInsert.succeeded) return rollback()
 
-        val partId = bridge.findPartIdByContentId(mmsId = mmsId, contentId = contentId)
+        val partId = imagePartInsert.rowId?.takeIf { it > 0L }
+            ?: bridge.findPartIdByContentId(mmsId = mmsId, contentId = contentId)
             ?: return rollback()
 
-        val imageWrite = bridge.runCommand(
-            cmd = buildMmsPartWriteCommand(partId),
-            actionLabel = "Wrote MMS image bytes for partId=$partId",
-            stdinBytes = imageBytes,
-        )
-        if (!imageWrite.success) return rollback()
+        if (!bridge.writeMmsPartBytes(partId, imageBytes)) return rollback()
 
-        val moveToInbox = bridge.runCommand(
-            cmd = buildMmsMoveToInboxCommand(mmsId = mmsId, timestampSec = restoreTimestampSec),
-            actionLabel = "Moved MMS id=$mmsId to inbox",
-        )
-        if (!moveToInbox.success || !bridge.isMmsInInbox(mmsId)) return rollback()
+        if (!bridge.moveMmsToInbox(mmsId = mmsId, timestampSec = restoreTimestampSec)) {
+            return rollback()
+        }
 
         return true
     }
 
-    private class AndroidSmsRestoreBridge(
-        private val context: Context?,
-    ) : SmsRestoreBridge {
+    private fun isValidInsert(result: InsertResult): Boolean =
+        result.succeeded && (result.rowId ?: 0L) > 0L
+
+    private class AndroidDirectTelephonyBridge(
+        private val context: Context,
+    ) : DirectTelephonyBridge {
         override fun hasPermission(): Boolean = ShizukuHelper.hasPermission()
 
-        override fun ensureWriteSmsAppOp(): Boolean = ShizukuHelper.ensureWriteSmsAppOp()
-
-        override fun runCommand(
-            cmd: Array<String>,
-            actionLabel: String,
-        ): ShizukuCommandResult = runShizukuCommand(cmd, actionLabel)
+        override fun ensureAppWriteSmsAppOp(): Boolean =
+            ensureAppWriteSmsAppOp(context.packageName)
 
         override fun defaultSmsSubId(): Int? = resolveDefaultSmsSubId()
 
-        override fun isSmsInInbox(
-            smsId: Long?,
+        override fun resolveThreadId(recipients: List<String>): Long? {
+            val cleaned = recipients.map { it.trim() }.filter { it.isNotEmpty() }
+            if (cleaned.isEmpty()) return null
+            return try {
+                val uri = buildThreadIdUri(cleaned).toUri()
+                context.contentResolver.query(
+                    uri,
+                    arrayOf("_id"),
+                    null,
+                    null,
+                    null,
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        cursor.getLong(0).takeIf { it > 0L }
+                    } else {
+                        null
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "ContentResolver threadId lookup failed", e)
+                null
+            }
+        }
+
+        override fun hasMatchingSmsInInbox(
             sender: String,
             body: String,
-            minTimestampMs: Long,
+            dateSentMs: Long,
         ): Boolean {
-            if (context != null &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) ==
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) !=
                 PackageManager.PERMISSION_GRANTED
             ) {
-                try {
-                    if (smsId != null && smsId > 0L) {
-                        context.contentResolver.query(
-                            Telephony.Sms.Inbox.CONTENT_URI,
-                            arrayOf(Telephony.Sms._ID),
-                            "${Telephony.Sms._ID} = ?",
-                            arrayOf(smsId.toString()),
-                            null,
-                        )?.use { cursor ->
-                            if (cursor.moveToFirst()) return true
-                        }
-                    }
-                    val targetKey = com.smashsms.data.AllowedSender.normalize(sender)
-                    context.contentResolver.query(
-                        Telephony.Sms.Inbox.CONTENT_URI,
-                        arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.BODY),
-                        "${Telephony.Sms.DATE} >= ?",
-                        arrayOf(minTimestampMs.toString()),
-                        "${Telephony.Sms.DATE} DESC",
-                    )?.use { cursor ->
-                        val addrIdx = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
-                        val bodyIdx = cursor.getColumnIndex(Telephony.Sms.BODY)
-                        while (cursor.moveToNext()) {
-                            val addr = if (addrIdx >= 0) cursor.getString(addrIdx).orEmpty() else ""
-                            val msgBody = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty() else ""
-                            val senderMatches = if (targetKey.isNotEmpty()) {
-                                com.smashsms.data.AllowedSender.normalize(addr) == targetKey
-                            } else {
-                                addr.trim().equals(sender.trim(), ignoreCase = true)
-                            }
-                            if (senderMatches && msgBody.trim() == body.trim()) {
-                                return true
-                            }
-                        }
-                    }
-                    return false
-                } catch (e: Exception) {
-                    Log.w(TAG, "Direct ContentResolver check failed for restored SMS", e)
-                }
+                return false
             }
-
-            if (smsId != null && smsId > 0L) {
-                val query = runShizukuCommand(
-                    cmd = arrayOf(
-                        "content",
-                        "query",
-                        "--uri",
-                        "content://sms/inbox",
-                        "--projection",
-                        "_id",
-                        "--where",
-                        "_id=$smsId",
+            val expectedBody = normalizeBodyForMatch(body)
+            val minDateMs = (dateSentMs - DUPLICATE_TIME_SLOP_MS).coerceAtLeast(0L)
+            return try {
+                context.contentResolver.query(
+                    Telephony.Sms.Inbox.CONTENT_URI,
+                    arrayOf(
+                        Telephony.Sms.ADDRESS,
+                        Telephony.Sms.BODY,
+                        Telephony.Sms.DATE,
+                        Telephony.Sms.DATE_SENT,
                     ),
-                    actionLabel = "Verified restored SMS id=$smsId",
-                )
-                return query.success && parseIdFromContentQueryOutput(query.stdout) == smsId
+                    "${Telephony.Sms.DATE} >= ? OR ${Telephony.Sms.DATE_SENT} = ?",
+                    arrayOf(minDateMs.toString(), dateSentMs.toString()),
+                    "${Telephony.Sms.DATE} DESC",
+                )?.use { cursor ->
+                    val addrIdx = cursor.getColumnIndex(Telephony.Sms.ADDRESS)
+                    val bodyIdx = cursor.getColumnIndex(Telephony.Sms.BODY)
+                    var checked = 0
+                    while (cursor.moveToNext() && checked < DUPLICATE_SMS_SCAN_LIMIT) {
+                        checked++
+                        val addr = if (addrIdx >= 0) cursor.getString(addrIdx).orEmpty() else ""
+                        val msgBody = if (bodyIdx >= 0) cursor.getString(bodyIdx).orEmpty() else ""
+                        if (sendersMatch(addr, sender) &&
+                            normalizeBodyForMatch(msgBody) == expectedBody
+                        ) {
+                            return@use true
+                        }
+                    }
+                    false
+                } ?: false
+            } catch (e: Exception) {
+                Log.w(TAG, "Duplicate SMS inbox check failed", e)
+                false
             }
-            return true
         }
-    }
 
-    private class AndroidMmsRestoreBridge(
-        private val context: Context,
-    ) : MmsRestoreBridge {
-        override fun hasPermission(): Boolean = ShizukuHelper.hasPermission()
+        override fun insertSms(spec: SmsInsertSpec): InsertResult {
+            return try {
+                val values = ContentValues().apply {
+                    put(Telephony.Sms.ADDRESS, spec.address)
+                    put(Telephony.Sms.BODY, spec.body)
+                    put(Telephony.Sms.DATE, spec.dateMs)
+                    put(Telephony.Sms.DATE_SENT, spec.dateSentMs)
+                    put(Telephony.Sms.READ, 0)
+                    put(Telephony.Sms.SEEN, 0)
+                    put(Telephony.Sms.TYPE, Telephony.Sms.MESSAGE_TYPE_INBOX)
+                    if (spec.threadId != null && spec.threadId > 0L) {
+                        put(Telephony.Sms.THREAD_ID, spec.threadId)
+                    }
+                    if (spec.subId != null && spec.subId >= 0) {
+                        put(Telephony.Sms.SUBSCRIPTION_ID, spec.subId)
+                    }
+                }
+                val uri = context.contentResolver.insert(Telephony.Sms.Inbox.CONTENT_URI, values)
+                val rowId = uri?.lastPathSegment?.toLongOrNull()
+                if (uri == null || rowId == null || rowId <= 0L) {
+                    appWriteSmsAppOpGranted = false
+                    Log.w(TAG, "ContentResolver SMS insert returned non-inserted URI: $uri")
+                    InsertResult(succeeded = false, rowId = rowId)
+                } else {
+                    Log.i(TAG, "Restored SMS via ContentResolver: $uri")
+                    InsertResult(succeeded = true, rowId = rowId)
+                }
+            } catch (e: Exception) {
+                appWriteSmsAppOpGranted = false
+                Log.w(TAG, "ContentResolver SMS insert failed", e)
+                InsertResult(succeeded = false)
+            }
+        }
 
-        override fun ensureWriteSmsAppOp(): Boolean = ShizukuHelper.ensureWriteSmsAppOp()
+        override fun hasMatchingMmsInInbox(sender: String, dateSentSec: Long): Boolean {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return false
+            }
+            val minSec = (dateSentSec - DUPLICATE_MMS_TIME_SLOP_SEC).coerceAtLeast(0L)
+            val maxSec = dateSentSec + DUPLICATE_MMS_TIME_SLOP_SEC
+            return try {
+                val candidateIds = mutableListOf<Long>()
+                context.contentResolver.query(
+                    Telephony.Mms.Inbox.CONTENT_URI,
+                    arrayOf(Telephony.Mms._ID),
+                    "${Telephony.Mms.DATE_SENT} = ? OR (${Telephony.Mms.DATE} >= ? AND ${Telephony.Mms.DATE} <= ?)",
+                    arrayOf(dateSentSec.toString(), minSec.toString(), maxSec.toString()),
+                    "${Telephony.Mms._ID} DESC",
+                )?.use { cursor ->
+                    while (cursor.moveToNext()) {
+                        candidateIds += cursor.getLong(0)
+                    }
+                }
+                for (mmsId in candidateIds) {
+                    val hasSender = context.contentResolver.query(
+                        "content://mms/$mmsId/addr".toUri(),
+                        arrayOf(Telephony.Mms.Addr.ADDRESS),
+                        "${Telephony.Mms.Addr.TYPE} = ?",
+                        arrayOf(MMS_ADDR_TYPE_FROM.toString()),
+                        null,
+                    )?.use { cursor ->
+                        while (cursor.moveToNext()) {
+                            val addr = cursor.getString(0).orEmpty()
+                            if (sendersMatch(addr, sender)) return@use true
+                        }
+                        false
+                    } ?: false
+                    if (hasSender) return true
+                }
+                false
+            } catch (e: Exception) {
+                Log.w(TAG, "Duplicate MMS inbox check failed", e)
+                false
+            }
+        }
 
-        override fun runCommand(
-            cmd: Array<String>,
-            actionLabel: String,
-            stdinBytes: ByteArray?,
-        ): ShizukuCommandResult = runShizukuCommand(cmd, actionLabel, stdinBytes)
-
-        override fun defaultSmsSubId(): Int? = resolveDefaultSmsSubId()
+        override fun insertMmsDraft(spec: MmsDraftSpec): InsertResult {
+            return try {
+                val values = ContentValues().apply {
+                    put(Telephony.Mms.MESSAGE_BOX, MMS_BOX_DRAFTS)
+                    put(Telephony.Mms.DATE, spec.timestampSec)
+                    put(Telephony.Mms.DATE_SENT, spec.dateSentSec)
+                    put(Telephony.Mms.READ, 0)
+                    put(Telephony.Mms.SEEN, 0)
+                    put(Telephony.Mms.MESSAGE_TYPE, MMS_TYPE_RETRIEVE_CONF)
+                    put(Telephony.Mms.MMS_VERSION, MMS_VERSION_1_2)
+                    put(Telephony.Mms.CONTENT_TYPE, MMS_CONTENT_TYPE_MULTIPART_RELATED)
+                    put(Telephony.Mms.MESSAGE_ID, spec.messageId)
+                    put(Telephony.Mms.MESSAGE_SIZE, spec.messageSize)
+                    put(Telephony.Mms.TEXT_ONLY, if (spec.textOnly) 1 else 0)
+                    if (spec.threadId != null && spec.threadId > 0L) {
+                        put(Telephony.Mms.THREAD_ID, spec.threadId)
+                    }
+                    if (spec.subId != null && spec.subId >= 0) {
+                        put(Telephony.Mms.SUBSCRIPTION_ID, spec.subId)
+                    }
+                }
+                val uri = context.contentResolver.insert(Telephony.Mms.Draft.CONTENT_URI, values)
+                val rowId = uri?.lastPathSegment?.toLongOrNull()
+                if (uri == null || rowId == null || rowId <= 0L) {
+                    appWriteSmsAppOpGranted = false
+                    Log.w(TAG, "ContentResolver MMS draft insert returned non-inserted URI: $uri")
+                    InsertResult(succeeded = false, rowId = rowId)
+                } else {
+                    InsertResult(succeeded = true, rowId = rowId)
+                }
+            } catch (e: Exception) {
+                appWriteSmsAppOpGranted = false
+                Log.w(TAG, "ContentResolver MMS draft insert failed", e)
+                InsertResult(succeeded = false)
+            }
+        }
 
         override fun findMmsIdByMessageId(messageId: String): Long? {
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) ==
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) !=
                 PackageManager.PERMISSION_GRANTED
             ) {
-                try {
-                    context.contentResolver.query(
-                        Telephony.Mms.CONTENT_URI,
-                        arrayOf(Telephony.Mms._ID),
-                        "${Telephony.Mms.MESSAGE_ID} = ?",
-                        arrayOf(messageId),
-                        "${Telephony.Mms._ID} DESC",
-                    )?.use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            return cursor.getLong(0)
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Direct ContentResolver lookup failed for MMS m_id", e)
-                }
+                return null
             }
-            val result = runShizukuCommand(
-                cmd = buildMmsIdQueryCommand(messageId),
-                actionLabel = "Queried MMS id for $messageId",
-            )
-            return if (result.success) parseIdFromContentQueryOutput(result.stdout) else null
+            return try {
+                context.contentResolver.query(
+                    Telephony.Mms.CONTENT_URI,
+                    arrayOf(Telephony.Mms._ID),
+                    "${Telephony.Mms.MESSAGE_ID} = ?",
+                    arrayOf(messageId),
+                    "${Telephony.Mms._ID} DESC",
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getLong(0) else null
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "ContentResolver lookup failed for MMS m_id", e)
+                null
+            }
+        }
+
+        override fun insertMmsAddr(mmsId: Long, spec: MmsAddrSpec): Boolean {
+            return try {
+                val values = ContentValues().apply {
+                    put(Telephony.Mms.Addr.ADDRESS, spec.address)
+                    put(Telephony.Mms.Addr.TYPE, spec.type)
+                    put(Telephony.Mms.Addr.CHARSET, spec.charset)
+                }
+                val uri = context.contentResolver.insert(
+                    "content://mms/$mmsId/addr".toUri(),
+                    values,
+                )
+                uri != null
+            } catch (e: Exception) {
+                appWriteSmsAppOpGranted = false
+                Log.w(TAG, "ContentResolver MMS addr insert failed for id=$mmsId", e)
+                false
+            }
+        }
+
+        override fun insertMmsPart(mmsId: Long, spec: MmsPartSpec): InsertResult {
+            return try {
+                val values = ContentValues().apply {
+                    put(Telephony.Mms.Part.SEQ, spec.seq)
+                    put(Telephony.Mms.Part.CONTENT_TYPE, spec.contentType)
+                    if (spec.charset > 0) {
+                        put(Telephony.Mms.Part.CHARSET, spec.charset)
+                    }
+                    put(Telephony.Mms.Part.NAME, spec.name)
+                    put(Telephony.Mms.Part.CONTENT_ID, spec.contentId)
+                    put(Telephony.Mms.Part.CONTENT_LOCATION, spec.contentLocation)
+                    if (spec.text != null) {
+                        put(Telephony.Mms.Part.TEXT, spec.text)
+                    }
+                }
+                val uri = context.contentResolver.insert(
+                    "content://mms/$mmsId/part".toUri(),
+                    values,
+                )
+                if (uri == null) {
+                    appWriteSmsAppOpGranted = false
+                    InsertResult(succeeded = false)
+                } else {
+                    InsertResult(succeeded = true, rowId = uri.lastPathSegment?.toLongOrNull())
+                }
+            } catch (e: Exception) {
+                appWriteSmsAppOpGranted = false
+                Log.w(TAG, "ContentResolver MMS part insert failed for id=$mmsId", e)
+                InsertResult(succeeded = false)
+            }
         }
 
         override fun findPartIdByContentId(mmsId: Long, contentId: String): Long? {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return null
+            }
             val partUri = Uri.withAppendedPath(Telephony.Mms.CONTENT_URI, "part")
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) ==
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                try {
-                    context.contentResolver.query(
-                        partUri,
-                        arrayOf(Telephony.Mms.Part._ID),
-                        "${Telephony.Mms.Part.MSG_ID} = ? AND ${Telephony.Mms.Part.CONTENT_ID} = ?",
-                        arrayOf(mmsId.toString(), "<$contentId>"),
-                        "${Telephony.Mms.Part._ID} DESC",
-                    )?.use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            return cursor.getLong(0)
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Direct ContentResolver lookup failed for MMS partId", e)
+            return try {
+                context.contentResolver.query(
+                    partUri,
+                    arrayOf(Telephony.Mms.Part._ID),
+                    "${Telephony.Mms.Part.MSG_ID} = ? AND ${Telephony.Mms.Part.CONTENT_ID} = ?",
+                    arrayOf(mmsId.toString(), "<$contentId>"),
+                    "${Telephony.Mms.Part._ID} DESC",
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getLong(0) else null
                 }
+            } catch (e: Exception) {
+                Log.w(TAG, "ContentResolver lookup failed for MMS partId", e)
+                null
             }
-            val result = runShizukuCommand(
-                cmd = buildMmsPartIdQueryCommand(mmsId, contentId),
-                actionLabel = "Queried MMS partId for mmsId=$mmsId",
-            )
-            return if (result.success) parseIdFromContentQueryOutput(result.stdout) else null
         }
 
-        override fun isMmsInInbox(mmsId: Long): Boolean {
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) ==
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                try {
-                    context.contentResolver.query(
-                        Telephony.Mms.Inbox.CONTENT_URI,
-                        arrayOf(Telephony.Mms._ID),
-                        "${Telephony.Mms._ID} = ?",
-                        arrayOf(mmsId.toString()),
-                        null,
-                    )?.use { cursor ->
-                        return cursor.moveToFirst()
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Direct ContentResolver check failed for restored MMS id=$mmsId", e)
-                }
-            }
-            val query = runShizukuCommand(
-                cmd = arrayOf(
-                    "content",
-                    "query",
-                    "--uri",
-                    "content://mms/inbox",
-                    "--projection",
-                    "_id",
-                    "--where",
-                    "_id=$mmsId",
-                ),
-                actionLabel = "Verified restored MMS id=$mmsId",
-            )
-            return query.success && parseIdFromContentQueryOutput(query.stdout) == mmsId
-        }
-    }
-
-    private fun runShizukuCommand(
-        cmd: Array<String>,
-        actionLabel: String,
-        stdinBytes: ByteArray? = null,
-    ): ShizukuCommandResult {
-        val method = newProcessMethod ?: return ShizukuCommandResult(success = false)
-        var process: ShizukuRemoteProcess? = null
-        return try {
-            process = method.invoke(null, cmd, null, null) as ShizukuRemoteProcess
-            if (stdinBytes != null) {
-                process.outputStream.use { out ->
-                    out.write(stdinBytes)
+        override fun writeMmsPartBytes(partId: Long, bytes: ByteArray): Boolean {
+            return try {
+                val partUri = "content://mms/part/$partId".toUri()
+                val stream = context.contentResolver.openOutputStream(partUri, "w")
+                    ?: context.contentResolver.openOutputStream(partUri)
+                    ?: return false
+                stream.use { out ->
+                    out.write(bytes)
                     out.flush()
                 }
+                true
+            } catch (e: Exception) {
+                appWriteSmsAppOpGranted = false
+                Log.w(TAG, "ContentResolver MMS part write failed for partId=$partId", e)
+                false
             }
-            val stdout = process.inputStream.bufferedReader().use { it.readText() }
-            val stderr = process.errorStream.bufferedReader().use { it.readText() }
-            val exitCode = process.waitFor()
-            val success = isCommandOutputSuccessful(
-                cmd = cmd,
-                exitCode = exitCode,
-                stdout = stdout,
-                stderr = stderr,
-            )
-            if (!success) {
-                if (cmd.firstOrNull() == "content") {
-                    writeSmsAppOpGranted = false
+        }
+
+        override fun moveMmsToInbox(mmsId: Long, timestampSec: Long): Boolean {
+            return try {
+                val values = ContentValues().apply {
+                    put(Telephony.Mms.MESSAGE_BOX, MMS_BOX_INBOX)
+                    put(Telephony.Mms.DATE, timestampSec)
+                    put(Telephony.Mms.READ, 0)
+                    put(Telephony.Mms.SEEN, 0)
                 }
-                Log.w(TAG, "$actionLabel failed (exit=$exitCode): stdout=$stdout stderr=$stderr")
-            } else {
-                Log.i(TAG, "$actionLabel: $stdout")
+                val updated = context.contentResolver.update(
+                    "content://mms/$mmsId".toUri(),
+                    values,
+                    null,
+                    null,
+                )
+                if (updated > 0) {
+                    Log.i(TAG, "Restored MMS id=$mmsId via ContentResolver")
+                    true
+                } else {
+                    false
+                }
+            } catch (e: Exception) {
+                appWriteSmsAppOpGranted = false
+                Log.w(TAG, "ContentResolver MMS move-to-inbox failed for id=$mmsId", e)
+                false
             }
-            ShizukuCommandResult(
-                success = success,
-                stdout = stdout,
-                stderr = stderr,
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed executing Shizuku command ($actionLabel)", e)
-            ShizukuCommandResult(success = false)
-        } finally {
-            try {
-                process?.destroy()
-            } catch (_: Exception) {
+        }
+
+        override fun deleteSmsById(smsId: Long): Boolean {
+            return try {
+                val deleted = context.contentResolver.delete(
+                    Telephony.Sms.CONTENT_URI,
+                    "${Telephony.Sms._ID} = ?",
+                    arrayOf(smsId.toString()),
+                )
+                if (deleted > 0) {
+                    Log.i(TAG, "Deleted SMS id=$smsId via ContentResolver")
+                    true
+                } else {
+                    false
+                }
+            } catch (e: Exception) {
+                appWriteSmsAppOpGranted = false
+                Log.w(TAG, "ContentResolver delete failed for SMS id=$smsId", e)
+                false
+            }
+        }
+
+        override fun deleteSmsByAddress(sender: String): Boolean {
+            return try {
+                val deleted = context.contentResolver.delete(
+                    Telephony.Sms.CONTENT_URI,
+                    "${Telephony.Sms.ADDRESS} = ?",
+                    arrayOf(sender),
+                )
+                if (deleted > 0) {
+                    Log.i(TAG, "Deleted SMS for $sender via ContentResolver (count=$deleted)")
+                    true
+                } else {
+                    false
+                }
+            } catch (e: Exception) {
+                appWriteSmsAppOpGranted = false
+                Log.w(TAG, "ContentResolver delete failed for SMS sender=$sender", e)
+                false
+            }
+        }
+
+        override fun deleteMmsById(mmsId: Long): Boolean {
+            return try {
+                val deleted = context.contentResolver.delete(
+                    Telephony.Mms.CONTENT_URI,
+                    "${Telephony.Mms._ID} = ?",
+                    arrayOf(mmsId.toString()),
+                )
+                if (deleted > 0) {
+                    Log.i(TAG, "Deleted MMS id=$mmsId via ContentResolver")
+                    true
+                } else {
+                    false
+                }
+            } catch (e: Exception) {
+                appWriteSmsAppOpGranted = false
+                Log.w(TAG, "ContentResolver delete failed for MMS id=$mmsId", e)
+                false
             }
         }
     }
