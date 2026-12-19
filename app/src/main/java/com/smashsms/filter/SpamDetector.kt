@@ -8,8 +8,13 @@ object SpamDetector {
 
     data class SpamRule(
         val name: String,
-        val regexes: List<Regex>,
+        val matcher: (String) -> Boolean,
     ) {
+        constructor(name: String, regexes: List<Regex>) : this(
+            name = name,
+            matcher = { text -> regexes.any { it.containsMatchIn(text) } },
+        )
+
         constructor(name: String, regex: Regex) : this(name, listOf(regex))
     }
 
@@ -19,6 +24,19 @@ object SpamDetector {
     )
 
     const val RULE_UNKNOWN_IMAGE = "Unknown Image"
+    private const val OPT_OUT_TAIL_LENGTH = 12
+
+    private val optOutWordRegex = Regex(
+        """(?<![a-z])(?:stop|end|quit|cancel|opt[\s-]*out|unsubscribe)(?![a-z])""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private fun hasOptOutWordInTail(text: String): Boolean {
+        val trimmed = text.trimEnd()
+        if (trimmed.isEmpty()) return false
+        val tailStart = (trimmed.length - OPT_OUT_TAIL_LENGTH).coerceAtLeast(0)
+        return optOutWordRegex.findAll(trimmed).any { it.range.first >= tailStart }
+    }
 
     private val rules: List<SpamRule> = listOf(
         SpamRule(
@@ -26,14 +44,12 @@ object SpamDetector {
             listOf(
                 Regex("""actblue|\b[a-z0-9-]+pac\.(?:com|org|net)/\S+""", RegexOption.IGNORE_CASE),
                 Regex("""\bPAC\b"""),
+                Regex("""\b(?:senate|senators?)\b""", RegexOption.IGNORE_CASE),
             ),
         ),
         SpamRule(
             "Opt-Out Prompt",
-            Regex(
-                """\b(?:end\s*2\s*end|stop\s*2\s*end|stop\s+to\s+end|(?:(?:reply|txt|text)\s+)?(?:stop\s+to\s+(?:opt[\s-]*out|quit|cancel|unsubscribe|end)|end\s+to\s+(?:opt[\s-]*out|quit|cancel|unsubscribe))|(?:reply|txt|text)\s+(?:stop|end))\b""",
-                RegexOption.IGNORE_CASE,
-            ),
+            ::hasOptOutWordInTail,
         ),
         SpamRule(
             "Fundraising",
@@ -136,7 +152,7 @@ object SpamDetector {
         }
 
         for (rule in rules) {
-            if (rule.regexes.any { it.containsMatchIn(text) }) {
+            if (rule.matcher(text)) {
                 return SpamMatch(isSpam = true, matchedRule = rule.name)
             }
         }

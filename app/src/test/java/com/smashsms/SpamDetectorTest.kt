@@ -15,12 +15,12 @@ class SpamDetectorTest {
     fun detectsPoliticalFundraisingAndOptOutPatterns() {
         val spamSamples = listOf(
             "Donate today at https://secure.actblue.com/donate/example",
-            "Urgent alert! Reply STOP to end messages.",
+            "Urgent alert! Reply STOP to end.",
             "Text STOP2END to opt out.",
             "Can you chip in \$5 before midnight?",
             "UNLOCK YOUR 400% MATCH BEFORE MIDNIGHT!",
             "FEC deadline is tonight at 11:59 PM.",
-            "Reply STOP to quit receiving alerts.",
+            "Reply STOP to quit.",
             "Urgent alert! Take a look >> example-campaign.org/l/abc123 End2End",
             "Just voted! Share this: examplepac.com/l/def456 End2End",
             "Will you donate now? https://charity-example.org/xyz789 Example Org Stop To End",
@@ -29,6 +29,9 @@ class SpamDetectorTest {
             "Example Org has grassroots donors like you & a 2x match! > example-dems.org/l/ghi789 End2End",
             "I'm working with realtors in Springfield and there are buyers actively looking... do you have any plans of moving in the next 12 months?",
             "Link without footer: https://sample-pac.com/l/jkl012",
+            "Check out this message Stop=End",
+            "Help us flip the Senate this November!",
+            "Join Senator Smith at tomorrow's town hall.",
         )
 
         for (sample in spamSamples) {
@@ -48,6 +51,9 @@ class SpamDetectorTest {
             "Want to play pac-man or visit the pacific coast?",
             "Support the campaign on WinRed right now!",
             "Link from ngpvan.com/xyz",
+            "See you this weekend!",
+            "Thanks my friend!",
+            "Please send it soon!",
         )
 
         for (sample in hamSamples) {
@@ -71,6 +77,9 @@ class SpamDetectorTest {
             "Just voted! Share this: examplepac.com/l/def456",
             "Link without footer: https://sample-pac.com/l/jkl012",
             "Asking for \$5 for EXAMPLE PAC today.",
+            "Important update from the Senate race.",
+            "Meet Senator Jane Doe this Friday.",
+            "Two senators signed the letter.",
         )
         for (sample in politicalSamples) {
             val match = SpamDetector.detect(sample)
@@ -87,8 +96,12 @@ class SpamDetectorTest {
             "Urgent alert! End2End",
             "Text STOP2END to opt out.",
             "Example Org Stop To End",
-            "Reply STOP to quit receiving alerts.",
+            "Example Org Stop=End",
+            "Example Org End=Stop",
+            "Example Org Stop to stop",
+            "Reply STOP to quit.",
             "Text STOP to unsubscribe",
+            "Reply STOP to cancel",
             "Txt END",
         )
         for (sample in optOutSamples) {

@@ -86,13 +86,13 @@ class RecentMessageScannerTest {
             RecentMessageScanner.SmsCandidate(
                 id = 12L,
                 sender = "+15552220003",
-                body = "End2End urgent alert",
+                body = "Urgent alert End2End",
                 timestamp = now - 30_000L,
             ),
             RecentMessageScanner.SmsCandidate(
                 id = 13L,
                 sender = "555-222-0003",
-                body = "End2End urgent alert",
+                body = "Urgent alert End2End",
                 timestamp = now - 29_000L,
             ),
         )
